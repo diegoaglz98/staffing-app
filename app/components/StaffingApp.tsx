@@ -761,7 +761,7 @@ export default function StaffingApp() {
   const [dragOverOnboarding, setDragOverOnboarding] = useState(false)
   const [pendingDrop, setPendingDrop] = useState<{ staffId: string; projectId: string } | null>(null)
   const [pendingMove, setPendingMove] = useState<{ assignmentId: string; projectId: string } | null>(null)
-  const [confirmFreeStaff, setConfirmFreeStaff] = useState<{ projectId: string; count: number } | null>(null)
+  const [confirmFreeStaff, setConfirmFreeStaff] = useState<{ projectId: string; count: number; status?: string } | null>(null)
   const [pendingOOO, setPendingOOO] = useState<{ staffId: string; assignmentId: string | null } | null>(null)
   const [oooDate, setOooDate] = useState('')
   const [pendingFlex, setPendingFlex] = useState<{ staffId: string; assignmentId: string | null } | null>(null)
@@ -927,15 +927,15 @@ export default function StaffingApp() {
       is_pilot: editProject.is_pilot,
       is_internal: editProject.is_internal,
     }
-    const wasCompleted = projects.find(p => p.id === id)?.status === 'completed'
+    const prevStatus = projects.find(p => p.id === id)?.status
     const { data } = await supabase.from('projects').update(updates).eq('id', id).select().single()
     if (data) {
       setProjects(projects.map(p => p.id === id ? data : p))
       setEditingProjectId(null)
-      // Newly completed project with staff → ask whether to free them up
+      // Newly paused or completed project with staff → ask whether to free them up
       const assignedCount = assignments.filter(a => a.project_id === id).length
-      if (data.status === 'completed' && !wasCompleted && assignedCount > 0) {
-        setConfirmFreeStaff({ projectId: id, count: assignedCount })
+      if (INACTIVE_STATUSES.includes(data.status) && data.status !== prevStatus && assignedCount > 0) {
+        setConfirmFreeStaff({ projectId: id, count: assignedCount, status: data.status })
       }
     }
   }
@@ -946,8 +946,8 @@ export default function StaffingApp() {
     if (data) {
       setProjects(projects.map(p => p.id === id ? data : p))
       const assignedCount = assignments.filter(a => a.project_id === id).length
-      if (status === 'completed' && prevStatus !== 'completed' && assignedCount > 0) {
-        setConfirmFreeStaff({ projectId: id, count: assignedCount })
+      if (INACTIVE_STATUSES.includes(status) && status !== prevStatus && assignedCount > 0) {
+        setConfirmFreeStaff({ projectId: id, count: assignedCount, status })
       }
     }
   }
@@ -7857,7 +7857,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       {confirmFreeStaff && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setConfirmFreeStaff(null)}>
           <div className="bg-gray-900 border border-gray-700 rounded-xl p-6 w-96 shadow-xl" onClick={e => e.stopPropagation()}>
-            <p className="text-sm font-semibold text-gray-100 mb-2">Project completed</p>
+            <p className="text-sm font-semibold text-gray-100 mb-2">Project {confirmFreeStaff.status === 'paused' ? 'paused' : 'completed'}</p>
             <p className="text-xs text-gray-400 mb-5">
               <span className="text-gray-200">{projects.find(p => p.id === confirmFreeStaff.projectId)?.name}</span> has{' '}
               <span className="text-gray-200">{confirmFreeStaff.count}</span> {confirmFreeStaff.count === 1 ? 'person' : 'people'} assigned.
