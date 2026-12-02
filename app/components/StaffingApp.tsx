@@ -661,6 +661,7 @@ export default function StaffingApp() {
   const [pendingOrgRemove, setPendingOrgRemove] = useState<string | null>(null)
   const [milestoneDrafts, setMilestoneDrafts] = useState<Record<string, { title: string; priority: string; due_date: string }>>({})
   const [hideEmptyMilestoneProjects, setHideEmptyMilestoneProjects] = useState(false)
+  const [msPpOnly, setMsPpOnly] = useState(false)
   const [showCompletedMilestones, setShowCompletedMilestones] = useState(false)
   const [msSummaryView, setMsSummaryView] = useState(false)
   // Summarized view sort by production plan: order is snapshotted on click so rows don't jump while using the steppers
@@ -5101,6 +5102,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   </button>
                   <div className="pl-1">{toggleSwitch(msSummaryView, () => setMsSummaryView(v => !v), 'Summarized view')}</div>
                   {!msSummaryView && <div className="pl-1">{toggleSwitch(showCompletedMilestones, () => setShowCompletedMilestones(v => !v), 'Show completed')}</div>}
+                  {msSummaryView && <div className="pl-1">{toggleSwitch(msPpOnly, () => setMsPpOnly(v => !v), 'With a plan only')}</div>}
                   {!msSummaryView && <div className="pl-1">{toggleSwitch(hideEmptyMilestoneProjects, () => setHideEmptyMilestoneProjects(v => !v), 'With milestones only')}</div>}
                 </div>
                 {msSummaryView ? (
@@ -5142,7 +5144,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                 return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib)
                               })
                             : activeProjects
-                          ).map((p, i) => (
+                          ).filter(p => !msPpOnly || p.weekly_target != null).map((p, i) => (
                             <tr key={p.id} className="border-b border-gray-800/60 last:border-0 hover:bg-gray-800/20">
                               <td className="py-2.5 pl-5 pr-3 text-gray-600 text-xs">{i + 1}</td>
                               <td className="py-2.5 pr-3 text-gray-100">
