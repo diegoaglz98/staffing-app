@@ -663,6 +663,8 @@ export default function StaffingApp() {
   const [hideEmptyMilestoneProjects, setHideEmptyMilestoneProjects] = useState(false)
   const [showCompletedMilestones, setShowCompletedMilestones] = useState(false)
   const [msSummaryView, setMsSummaryView] = useState(false)
+  // Summarized view sort by production plan: order is snapshotted on click so rows don't jump while using the steppers
+  const [msPpSort, setMsPpSort] = useState<{ dir: 'desc' | 'asc'; order: string[] } | null>(null)
   // Consolidated Manager
   const [cmView, setCmView] = useState<'cards' | 'table'>('cards')
   const [cmFilter, setCmFilter] = useState<'all' | 'attention' | 'flagged' | 'understaffed' | 'nopp' | 'overdue' | 'p0' | 'noteam'>('all')
@@ -5111,11 +5113,36 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                           <tr className="text-left text-gray-500 border-b border-gray-800">
                             <th className="py-3 pl-5 pr-3 font-medium text-xs uppercase tracking-wider w-10">#</th>
                             <th className="py-3 pr-3 font-medium text-xs uppercase tracking-wider">Project</th>
-                            <th className="py-3 pr-5 font-medium text-xs uppercase tracking-wider text-right">Production plan (this week)</th>
+                            <th className="py-3 pr-5 font-medium text-xs uppercase tracking-wider text-right" aria-sort={msPpSort ? (msPpSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                              <button
+                                onClick={() => {
+                                  const dir = !msPpSort ? 'desc' : msPpSort.dir === 'desc' ? 'asc' : null
+                                  if (!dir) { setMsPpSort(null); return }
+                                  // Empty plans always go last; ties keep the original order
+                                  const order = [...activeProjects].sort((a, b) => {
+                                    const x = a.weekly_target, y = b.weekly_target
+                                    if (x == null || y == null) return x == null && y == null ? 0 : x == null ? 1 : -1
+                                    return dir === 'desc' ? y - x : x - y
+                                  }).map(p => p.id)
+                                  setMsPpSort({ dir, order })
+                                }}
+                                title={!msPpSort ? 'Sort high → low' : msPpSort.dir === 'desc' ? 'Sort low → high' : 'Clear sort'}
+                                className={`inline-flex items-center gap-1 uppercase tracking-wider hover:text-gray-200 ${msPpSort ? 'text-gray-200' : ''}`}
+                              >
+                                Production plan (this week)
+                                <span className="text-[10px]">{!msPpSort ? '↕' : msPpSort.dir === 'desc' ? '▼' : '▲'}</span>
+                              </button>
+                            </th>
                           </tr>
                         </thead>
                         <tbody>
-                          {activeProjects.map((p, i) => (
+                          {(msPpSort
+                            ? [...activeProjects].sort((a, b) => {
+                                const ia = msPpSort.order.indexOf(a.id), ib = msPpSort.order.indexOf(b.id)
+                                return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib)
+                              })
+                            : activeProjects
+                          ).map((p, i) => (
                             <tr key={p.id} className="border-b border-gray-800/60 last:border-0 hover:bg-gray-800/20">
                               <td className="py-2.5 pl-5 pr-3 text-gray-600 text-xs">{i + 1}</td>
                               <td className="py-2.5 pr-3 text-gray-100">
