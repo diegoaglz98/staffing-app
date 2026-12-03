@@ -320,7 +320,7 @@ type PlanPersonX = PlanPerson & { version_id?: string | null }
 type PlanPodX = { id: string; name: string; description: string | null; sort_order?: number | null }
 type PlanPodLinkX = { id: string; pod_a: string; pod_b: string }
 
-function buildOrgPlanningViewerHTML(d: { versions: PlanVersionX[]; people: PlanPersonX[]; pods: PlanPodX[]; links: PlanPodLinkX[]; targets?: PlanTarget[] }, consultantPositions: string[] | null, podOrder: string[]) {
+function buildOrgPlanningViewerHTML(d: { versions: PlanVersionX[]; people: PlanPersonX[]; pods: PlanPodX[]; links: PlanPodLinkX[]; targets?: PlanTarget[] }, consultantPositions: string[] | null, podOrder: string[], summary = false) {
   const icon = (name: string, cls = '') => `<span class="picon ${cls}" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${podIconPaths(name)}</svg></span>`
   const named = (name: string, cls = '') => `<span class="pname">${icon(name, cls)}${String(name).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))}</span>`
   const esc = (v: unknown) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
@@ -533,11 +533,11 @@ footer{color:var(--muted);font-size:12px;border-top:1px solid var(--line);paddin
 @media print{nav{position:static}section{break-inside:avoid-page}}
 </style></head><body><div class="wrap">
 <div class="top"><div><p class="eyebrow">Org planning</p><h1>GenAI Custom Org</h1></div><div class="topright"><div class="theme" role="group" aria-label="Theme"><button data-t="light">☀️ Light</button><button data-t="dark">🌙 Dark</button><button data-t="system">⚙️ System</button></div><p class="muted small" style="margin:0">Exported ${esc(stamp)} · ${plural(d.versions.length, 'version')} · ${plural(pods.length, 'pod')}</p></div></div>
-<nav>${nav}</nav>
+${summary ? '' : `<nav>${nav}</nav>`}
 ${podsSection}
-${compare}
-${versionSections}
-<footer><p><b>How headcount is counted:</b> <i>Overall team</i> is everyone below a lead (the lead isn't counted). A <i>sub-team</i> is led by a direct report who has a team name; its count includes the sub-lead and everyone below them. <i>Main team</i> is everyone else below the lead (including people under direct reports without a team name). Main team + sub-teams = overall team.</p><p><b>Headcount vs target:</b> a pod's actual is the sum of teams whose team name matches the pod (a combined name like "Code/Safety" counts toward the part not covered by its own sub-teams). Targets cover the people below the leads: sub-leads count toward their team, 2nd-line leads are shown in their own Leads row. Hover a pod name for its planning assumptions (queues / week × headcount per queue). Delta = actual − target (negative = below target). % of target = actual ÷ target. FTE % / Contractor %: share of actual headcount (GenAI Consultants count as contractors, everyone else as FTE). FTEs / target and Contractors / target: the number of actual FTEs / contractors and what % of the pod's target that is.</p><p>Confidential: contains planning data. Don't share outside the intended audience.</p></footer>
+${summary ? '' : compare}
+${summary ? '' : versionSections}
+<footer>${summary ? '' : `<p><b>How headcount is counted:</b> <i>Overall team</i> is everyone below a lead (the lead isn't counted). A <i>sub-team</i> is led by a direct report who has a team name; its count includes the sub-lead and everyone below them. <i>Main team</i> is everyone else below the lead (including people under direct reports without a team name). Main team + sub-teams = overall team.</p><p><b>Headcount vs target:</b> a pod's actual is the sum of teams whose team name matches the pod (a combined name like "Code/Safety" counts toward the part not covered by its own sub-teams). Targets cover the people below the leads: sub-leads count toward their team, 2nd-line leads are shown in their own Leads row. Hover a pod name for its planning assumptions (queues / week × headcount per queue). Delta = actual − target (negative = below target). % of target = actual ÷ target. FTE % / Contractor %: share of actual headcount (GenAI Consultants count as contractors, everyone else as FTE). FTEs / target and Contractors / target: the number of actual FTEs / contractors and what % of the pod's target that is.</p>`}<p>Confidential: contains planning data. Don't share outside the intended audience.</p></footer>
 </div>
 <script>
 (function(){
@@ -615,6 +615,7 @@ export default function StaffingApp() {
   const [opShowConsultants, setOpShowConsultants] = useState(true)
   // Which positions count as "consultants" (null = default: any position containing "consultant"); remembered per browser
   const [opCsvAsk, setOpCsvAsk] = useState(false)
+  const [opViewerAsk, setOpViewerAsk] = useState(false)
   const [opConsultantPositions, setOpConsultantPositions] = useState<string[] | null>(() => {
     try { const v = typeof window !== 'undefined' ? localStorage.getItem('op-consultant-positions') : null; return v ? JSON.parse(v) : null } catch { return null }
   })
@@ -2064,14 +2065,14 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
     setOpPods(list.map((p, n) => ({ ...p, sort_order: n })))
     await Promise.all(list.map((p, n) => opApi({ action: 'podUpdate', id: p.id, patch: { sort_order: n } })))
   }
-  async function exportOrgPlanningViewer() {
+  async function exportOrgPlanningViewer(summary = false) {
     const data = await opApi({ action: 'exportAll' })
     const podOrder = opArrangedPods((data.pods ?? []) as PlanPod[], (data.links ?? []) as PlanPodLink[]).map(p => p.id)
-    const html = buildOrgPlanningViewerHTML(data, opConsultantPositions, podOrder)
+    const html = buildOrgPlanningViewerHTML(data, opConsultantPositions, podOrder, summary)
     const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
     const a = document.createElement('a')
     a.href = url
-    a.download = `org-planning-viewer-${new Date().toISOString().split('T')[0]}.html`
+    a.download = `org-planning-viewer-${summary ? 'summary-' : ''}${new Date().toISOString().split('T')[0]}.html`
     a.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
@@ -6611,7 +6612,27 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 >{label}</button>
               ))}
               <div className="flex-1" />
-              <button onClick={exportOrgPlanningViewer} className="text-xs px-3 py-1 mb-1 mr-2 rounded-lg border border-gray-700 text-gray-300 hover:text-gray-100 hover:border-gray-500" title="Download a standalone HTML page with pod definitions, links and every org version">⬇ Export viewer</button>
+              <button onClick={() => setOpViewerAsk(true)} className="text-xs px-3 py-1 mb-1 mr-2 rounded-lg border border-gray-700 text-gray-300 hover:text-gray-100 hover:border-gray-500" title="Download a standalone HTML page with pod definitions, links and every org version">⬇ Export viewer</button>
+              {opViewerAsk && createPortal(
+                <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/50 p-4" onClick={() => setOpViewerAsk(false)}>
+                  <div role="dialog" aria-modal="true" className="w-full max-w-sm bg-gray-900 border border-gray-700 rounded-2xl p-5 shadow-xl" onClick={e => e.stopPropagation()}>
+                    <p className="text-gray-100 font-semibold mb-1">Export viewer</p>
+                    <p className="text-xs text-gray-500 mb-4">Which version of the HTML viewer do you want to download?</p>
+                    <div className="flex flex-col gap-2">
+                      <button autoFocus onClick={() => { setOpViewerAsk(false); exportOrgPlanningViewer(false) }} className="w-full text-left rounded-lg px-3 py-2 text-white" style={{ backgroundColor: '#193a29' }}>
+                        <span className="block text-sm font-medium">Detailed</span>
+                        <span className="block text-[11px] opacity-80">Pods & links, plus every org version, headcount and targets</span>
+                      </button>
+                      <button onClick={() => { setOpViewerAsk(false); exportOrgPlanningViewer(true) }} className="w-full text-left rounded-lg px-3 py-2 border border-gray-700 hover:border-gray-500">
+                        <span className="block text-sm font-medium text-gray-100">Summarized</span>
+                        <span className="block text-[11px] text-gray-500">Pod definitions only: the network and pod cards</span>
+                      </button>
+                      <button onClick={() => setOpViewerAsk(false)} className="text-xs text-gray-500 hover:text-gray-200 mt-1">Cancel</button>
+                    </div>
+                  </div>
+                </div>,
+                document.body
+              )}
               {(opSub === 'definition' || opHideRoster) && <button onClick={opLock} className="text-[11px] text-gray-500 hover:text-gray-200 mb-1" title="Lock Org planning">🔒 Lock</button>}
             </div>
           )
