@@ -6834,6 +6834,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             const id = e.dataTransfer.getData('id')
             if (!id || (type !== 'op-add' && type !== 'op-move')) return
             if (targetId && (id === targetId || isAncestorOrSelf(id, targetId))) return
+            // Expand the new manager and everyone above them so the person just placed is visible
+            if (targetId) setOpCollapsed(prev => {
+              const next = { ...prev }
+              for (let cur: string | null = targetId; cur; cur = parentOf(cur)) next[cur] = false
+              return next
+            })
             opUpdate(id, { in_chart: true, parent_id: targetId })
           }
 
