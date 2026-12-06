@@ -612,7 +612,7 @@ export default function StaffingApp() {
   const [opColorsOn, setOpColorsOn] = useState(true)
   const [opEditTeam, setOpEditTeam] = useState<string | null>(null)
   const [opImportMsg, setOpImportMsg] = useState('')
-  const [opShowConsultants, setOpShowConsultants] = useState(true)
+  const [opWho, setOpWho] = useState<'all' | 'consultants' | 'ftes'>('all')
   // Which positions count as "consultants" (null = default: any position containing "consultant"); remembered per browser
   const [opCsvAsk, setOpCsvAsk] = useState(false)
   const [opViewerAsk, setOpViewerAsk] = useState(false)
@@ -6795,9 +6795,20 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             return kids.sort((a, b) => (a.sort_order ?? 1e9) - (b.sort_order ?? 1e9) || a.name.localeCompare(b.name))
           }
           const roots = placed.filter(p => !parentOf(p.id)).sort((a, b) => a.name.localeCompare(b.name))
-          // Hidden consultants (and anyone under them) drop out of the drawn chart only
-          const shownKids = (id: string) => childrenOf(id).filter(k => opShowConsultants || !isConsultant(k))
-          const shownRoots = roots.filter(r => opShowConsultants || !isConsultant(r))
+          // Who's shown: everyone, consultants only, or FTEs only. People outside the filter stay on the chart
+          // (dimmed) only when someone shown sits below them, so the reporting line stays readable.
+          const matchesWho = (p: PlanPerson) => opWho === 'all' || (opWho === 'consultants' ? isConsultant(p) : !isConsultant(p))
+          const hasMatchMemo = new Map<string, boolean>()
+          const hasMatch = (id: string): boolean => {
+            if (hasMatchMemo.has(id)) return hasMatchMemo.get(id)!
+            hasMatchMemo.set(id, false) // guards against cycles
+            const p = byId.get(id)
+            const v = !!p && (matchesWho(p) || childrenOf(id).some(k => hasMatch(k.id)))
+            hasMatchMemo.set(id, v)
+            return v
+          }
+          const shownKids = (id: string) => childrenOf(id).filter(k => hasMatch(k.id))
+          const shownRoots = roots.filter(r => hasMatch(r.id))
           // Move a 2nd-line report one step left/right among its siblings, then save the whole order
           const moveSibling = async (p: PlanPerson, dir: -1 | 1) => {
             const parent = parentOf(p.id)
@@ -6816,8 +6827,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             try { await opApi({ action: 'updateMany', updates: list.map((x, n) => ({ id: x.id, patch: { sort_order: n } })) }) } catch { opLoad() }
           }
           const depthOf = (id: string) => { let d = 0, cur = parentOf(id); while (cur && d < 50) { d++; cur = parentOf(cur) } return d }
-          // Counts follow what's shown: hiding consultants removes them (and anything only reachable through them) from the totals
-          const descendantCount = (id: string): number => shownKids(id).reduce((n, c) => n + 1 + descendantCount(c.id), 0)
+          // Counts follow the filter: only people who match it are counted (dimmed context boxes aren't)
+          const descendantCount = (id: string): number => shownKids(id).reduce((n, c) => n + (matchesWho(c) ? 1 : 0) + descendantCount(c.id), 0)
           const isAncestorOrSelf = (anc: string, node: string) => { let cur: string | null = node; while (cur) { if (cur === anc) return true; cur = parentOf(cur) } return false }
           const teamOf = (id: string) => { let cur: string | null = id; while (cur) { const t = byId.get(cur)?.team_name; if (t && depthOf(cur) < 3) return t; cur = parentOf(cur) } return null }
           const LEVEL = [
@@ -6905,7 +6916,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
           }
 
           // Default view: only the top person and their direct reports are expanded.
-          const isOpCollapsed = (id: string) => opCollapsed[id] ?? depthOf(id) >= 1
+          // Dimmed context boxes open by default when filtering, so the matching people underneath are visible
+          const isOpCollapsed = (id: string) => opCollapsed[id] ?? (opWho !== 'all' && byId.get(id) && !matchesWho(byId.get(id)!) ? false : depthOf(id) >= 1)
           const card = (p: PlanPerson) => {
             const d = depthOf(p.id)
             const kids = shownKids(p.id)
@@ -6918,7 +6930,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onDragOver={e => { e.preventDefault(); setOpDragOver(p.id) }}
                 onDragLeave={() => setOpDragOver(null)}
                 onDrop={onDropTo(p.id)}
-                className={`org-node inline-block text-left rounded-lg border px-3 py-2 cursor-grab active:cursor-grabbing transition-all ${over ? 'border-[#193a29] bg-[#193a29]/30 scale-105' : colorFor(d, p)}`}
+                className={`org-node inline-block text-left rounded-lg border px-3 py-2 cursor-grab active:cursor-grabbing transition-all ${over ? 'border-[#193a29] bg-[#193a29]/30 scale-105' : colorFor(d, p)} ${!over && !matchesWho(p) ? 'opacity-40 hover:opacity-90' : ''}`}
+                title={!matchesWho(p) ? `Shown for context: ${opWho === 'consultants' ? 'not a consultant' : 'consultant'}, with matching people below` : undefined}
               >
                 <div className="flex items-center gap-2">
                   {opEditTeam === `name:${p.id}` ? (
@@ -6990,7 +7003,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
           const q = opRosterSearch.trim().toLowerCase()
           const roster = opPeople
             .filter(p => !opUnplacedOnly || !p.in_chart)
-            .filter(p => opShowConsultants || !isConsultant(p))
+            .filter(matchesWho)
             .filter(p => !q || p.name.toLowerCase().includes(q) || (p.position ?? '').toLowerCase().includes(q))
             .sort((a, b) => a.name.localeCompare(b.name))
           const teams = placed.filter(p => p.team_name && depthOf(p.id) < 3)
@@ -7270,7 +7283,16 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   </div>
                   <div className="flex items-center gap-3 flex-wrap">
                     <div className="relative flex items-center gap-1">
-                      {toggleSwitch(opShowConsultants, () => setOpShowConsultants(v => !v), `Show consultants${consultantCount ? ` (${consultantCount})` : ''}`)}
+                      <select
+                        value={opWho}
+                        onChange={e => setOpWho(e.target.value as 'all' | 'consultants' | 'ftes')}
+                        title="Who to show on the chart and roster"
+                        className={selectSmClass + ' !w-auto'}
+                      >
+                        <option value="all">Show everyone ({opPeople.length})</option>
+                        <option value="consultants">Consultants only ({consultantCount})</option>
+                        <option value="ftes">FTEs only ({opPeople.length - consultantCount})</option>
+                      </select>
                       <button onClick={() => setOpConsultantMenu(v => !v)} title="Choose which positions count as consultants" className="text-xs text-gray-500 hover:text-gray-200 px-1">⚙</button>
                       {opConsultantMenu && (
                         <>
@@ -7321,7 +7343,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   <div className="flex items-center gap-1.5 flex-wrap mb-3">
                     <span className="text-[11px] text-gray-500 mr-1">Teams:</span>
                     {teams.map(t => (
-                      <span key={t.id} className="text-[11px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-300" title={`Led by ${t.name}`}>🏷 {t.team_name} <span className="text-gray-500">· {descendantCount(t.id) + 1}</span></span>
+                      <span key={t.id} className="text-[11px] px-2 py-0.5 rounded-full bg-gray-800 text-gray-300" title={`Led by ${t.name}`}>🏷 {t.team_name} <span className="text-gray-500">· {descendantCount(t.id) + (matchesWho(t) ? 1 : 0)}</span></span>
                     ))}
                   </div>
                 )}
