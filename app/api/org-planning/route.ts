@@ -8,11 +8,11 @@ import { createHash, randomUUID, timingSafeEqual } from 'crypto'
 // service-role key, and only after the planning password has been entered.
 const PASSWORD = process.env.ORG_PLANNING_PASSWORD || 'SpartanPlanning2027'
 const COOKIE = 'org_planning'
-const TABLE = 'org_plan_people'
-const PODS = 'org_plan_pods'
-const VERSIONS = 'org_plan_versions'
-const POD_LINKS = 'org_plan_pod_links'
-const TARGETS = 'org_plan_targets'
+// Two scopes share this route: Org planning (password-protected, many versions) and the
+// GenAI Core workspace (its own gc_* tables, one version copied once from Org planning, no extra lock).
+const PLAN_TABLES = { TABLE: 'org_plan_people', PODS: 'org_plan_pods', VERSIONS: 'org_plan_versions', POD_LINKS: 'org_plan_pod_links', TARGETS: 'org_plan_targets' }
+const GC_TABLES = { TABLE: 'gc_people', PODS: 'gc_pods', VERSIONS: 'gc_versions', POD_LINKS: 'gc_pod_links', TARGETS: 'gc_targets' }
+const tablesFor = (scope: unknown) => (scope === 'gc' ? GC_TABLES : PLAN_TABLES)
 // Seeded the first time targets are loaded (Off-platform and Safety intentionally have none).
 const TARGET_SEED = [['Science', 18], ['Professional', 18], ['Code', 14], ['Multimodal', 15], ['Technical', 16]] as const
 // Planning assumptions behind each target: queues per week × headcount per queue.
@@ -47,12 +47,17 @@ function db() {
 const fail = (error: string, status = 500) => NextResponse.json({ error }, { status })
 
 export async function GET(request: Request) {
-  if (!(await unlocked())) return fail('locked', 401)
+  const scope = new URL(request.url).searchParams.get('scope')
+  const gc = scope === 'gc'
+  const { TABLE, VERSIONS } = tablesFor(scope)
+  if (!gc && !(await unlocked())) return fail('locked', 401)
   const { sb, error: keyError } = db()
   if (!sb) return fail(`setup: ${keyError}`)
   // Versions: each one is a full, independent copy of the roster + chart.
   let { data: versions, error: vErr } = await sb.from(VERSIONS).select('*').order('created_at', { ascending: true })
   if (vErr) return fail(`setup: ${vErr.message}`)
+  // GenAI Core starts empty until the Org planning "final version" is copied in (gcImport)
+  if (gc && !versions?.length) return NextResponse.json({ needsImport: true, people: [], versions: [] })
   if (!versions?.length) {
     const { data: v, error } = await sb.from(VERSIONS).insert([{ name: 'Version 1' }]).select().single()
     if (error) return fail(`setup: ${error.message}`)
@@ -88,7 +93,10 @@ export async function POST(request: Request) {
     return res
   }
 
-  if (!(await unlocked())) return fail('locked', 401)
+  const gc = body.scope === 'gc'
+  const { TABLE, PODS, VERSIONS, POD_LINKS, TARGETS } = tablesFor(body.scope)
+  // GenAI Core needs no planning password, except to copy data out of Org planning
+  if ((!gc || body.action === 'gcImport') && !(await unlocked())) return fail('locked', 401)
   const { sb, error: keyError } = db()
   if (!sb) return fail(`setup: ${keyError}`)
   const clean = (p: Person) => {
@@ -108,6 +116,56 @@ export async function POST(request: Request) {
   if (needsVersion && !vid) return fail('No version selected', 400)
 
   switch (body.action) {
+    // ---- GenAI Core: one-time copy of an Org planning version (chart people only), pods, links, targets ----
+    case 'gcImport': {
+      const P = PLAN_TABLES, G = GC_TABLES
+      const { count } = await sb.from(G.VERSIONS).select('id', { count: 'exact', head: true })
+      if ((count ?? 0) > 0) return fail('GenAI Core already has its org — the copy only happens once.', 400)
+      const { data: srcV, error: e0 } = await sb.from(P.VERSIONS).select('*').eq('id', body.sourceId).single()
+      if (e0 || !srcV) return fail(e0?.message ?? 'Version not found', 400)
+      const [ppl, pods, links, targets] = await Promise.all([
+        sb.from(P.TABLE).select('*').eq('version_id', srcV.id).eq('in_chart', true),
+        sb.from(P.PODS).select('*'),
+        sb.from(P.POD_LINKS).select('*'),
+        sb.from(P.TARGETS).select('*'),
+      ])
+      if (ppl.error) return fail(ppl.error.message)
+      const { data: v, error: e1 } = await sb.from(G.VERSIONS).insert([{ name: srcV.name }]).select().single()
+      if (e1) return fail(`setup: ${e1.message}`)
+      const undo = async () => { await sb.from(G.VERSIONS).delete().eq('id', v.id); await sb.from(G.PODS).delete().neq('id', '00000000-0000-0000-0000-000000000000'); await sb.from(G.TARGETS).delete().neq('id', '00000000-0000-0000-0000-000000000000') }
+      // Pods + links
+      const podMap = new Map((pods.data ?? []).map(p => [p.id as string, randomUUID()]))
+      if (podMap.size) {
+        const { error } = await sb.from(G.PODS).insert((pods.data ?? []).map(p => ({ id: podMap.get(p.id), name: p.name, description: p.description, sort_order: p.sort_order ?? null })))
+        if (error) { await undo(); return fail(error.message) }
+        const ls = (links.data ?? []).filter(l => podMap.has(l.pod_a) && podMap.has(l.pod_b)).map(l => { const [a, b] = [podMap.get(l.pod_a)!, podMap.get(l.pod_b)!].sort(); return { pod_a: a, pod_b: b } })
+        if (ls.length) { const { error: le } = await sb.from(G.POD_LINKS).insert(ls); if (le) { await undo(); return fail(le.message) } }
+      }
+      // Targets (copy whichever assumption columns exist)
+      const ts = (targets.data ?? []).map(t => { const { id: _i, created_at: _c, ...rest } = t; void _i; void _c; return rest })
+      if (ts.length) { const { error } = await sb.from(G.TARGETS).insert(ts); if (error) { await undo(); return fail(error.message) } }
+      // People on the chart, managers before reports
+      const src = ppl.data ?? []
+      const idMap = new Map(src.map(p => [p.id as string, randomUUID()]))
+      const rows = src.map(p => ({
+        id: idMap.get(p.id)!, version_id: v.id, name: p.name, position: p.position, team_name: p.team_name,
+        parent_id: p.parent_id ? idMap.get(p.parent_id) ?? null : null, in_chart: true, sort_order: p.sort_order ?? null,
+        ...(p.notes ? { notes: p.notes } : {}),
+      }))
+      const byId = new Map(rows.map(r => [r.id, r]))
+      const ordered: typeof rows = []
+      const done = new Set<string>()
+      const visit = (r: (typeof rows)[number], guard = new Set<string>()) => {
+        if (done.has(r.id) || guard.has(r.id)) return
+        guard.add(r.id)
+        const parent = r.parent_id ? byId.get(r.parent_id) : undefined
+        if (parent) visit(parent, guard)
+        done.add(r.id); ordered.push(r)
+      }
+      rows.forEach(r => visit(r))
+      if (ordered.length) { const { error } = await sb.from(G.TABLE).insert(ordered); if (error) { await undo(); return fail(error.message) } }
+      return NextResponse.json({ version: v, people: ordered.length, pods: podMap.size })
+    }
     // ---- Versions ----
     case 'versionCreate': {
       const name = String(body.name ?? '').trim() || 'New version'
@@ -177,7 +235,7 @@ export async function POST(request: Request) {
       const q = () => sb.from(TARGETS).select('*').order('sort_order', { ascending: true, nullsFirst: false }).order('name', { ascending: true })
       let { data, error } = await q()
       if (error) return fail(`targets-setup: ${error.message}`)
-      if (!data?.length && !body.noSeed) {
+      if (!data?.length && !body.noSeed && !gc) {
         const { error: e2 } = await sb.from(TARGETS).insert(TARGET_SEED.map(([name, target], i) => ({ name, target, sort_order: i })))
         if (e2) return fail(e2.message)
         ;({ data, error } = await q())

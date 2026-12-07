@@ -1,5 +1,5 @@
-import StaffingApp from './components/StaffingApp'
+import WorkspaceGate from './components/WorkspaceGate'
 
 export default function Page() {
-  return <StaffingApp />
+  return <WorkspaceGate />
 }

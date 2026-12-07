@@ -18,6 +18,7 @@ type Project = {
   is_internal: boolean
   weekly_target: number | null
   project_type: string | null
+  pod_id?: string | null // GenAI Core only
 }
 
 type ProjectType = {
@@ -551,7 +552,13 @@ ${summary ? '' : versionSections}
 </script></body></html>`
 }
 
-export default function StaffingApp() {
+export type Workspace = 'codepod' | 'genai'
+export default function StaffingApp({ workspace = 'codepod', onSwitchWorkspace }: { workspace?: Workspace; onSwitchWorkspace?: () => void } = {}) {
+  // GenAI Core reuses this app on its own tables (gc_*); Code Pod keeps the original tables untouched.
+  const GC = workspace === 'genai'
+  const T = GC
+    ? { projects: 'gc_projects', staff: 'gc_people', assignments: 'gc_assignments' }
+    : { projects: 'projects', staff: 'staff', assignments: 'assignments' }
   const [tab, setTab] = useState<'projects' | 'staff' | 'assignments' | 'dashboard' | 'scenarios' | 'milestones' | 'orgchart' | 'consolidated' | 'utilization' | 'orgplanning'>('dashboard')
   const [projects, setProjects] = useState<Project[]>([])
   const [staff, setStaff] = useState<Staff[]>([])
@@ -571,10 +578,10 @@ export default function StaffingApp() {
   const [newTypeName, setNewTypeName] = useState('')
   const [orgChart, setOrgChart] = useState<OrgNode[]>([])
   // Org planning
-  const [opState, setOpState] = useState<'unknown' | 'locked' | 'ready' | 'setup'>('unknown')
+  const [opState, setOpState] = useState<'unknown' | 'locked' | 'ready' | 'setup' | 'import'>('unknown')
   const [opSetupMsg, setOpSetupMsg] = useState('')
   const [opPeople, setOpPeople] = useState<PlanPerson[]>([])
-  const [opSub, setOpSub] = useState<'planning' | 'definition'>('planning')
+  const [opSub, setOpSub] = useState<'planning' | 'definition'>(GC ? 'definition' : 'planning')
   const [opVersions, setOpVersions] = useState<PlanVersion[]>([])
   const [opTargets, setOpTargets] = useState<PlanTarget[]>([])
   const [opTargetsSetup, setOpTargetsSetup] = useState<string | null>(null)
@@ -615,6 +622,16 @@ export default function StaffingApp() {
   const [opWho, setOpWho] = useState<'all' | 'consultants' | 'ftes'>('all')
   // Which positions count as "consultants" (null = default: any position containing "consultant"); remembered per browser
   const [opCsvAsk, setOpCsvAsk] = useState(false)
+  // GenAI Core: pods (for the project Pod column), its single org version, and setup errors (tables missing)
+  const [gcPods, setGcPods] = useState<PlanPod[]>([])
+  const [gcVersionId, setGcVersionId] = useState<string | null>(null)
+  const [gcSetup, setGcSetup] = useState<string | null>(null)
+  const [gcNewPod, setGcNewPod] = useState('')
+  const [gcStaffPodFilter, setGcStaffPodFilter] = useState('')
+  const [gcGroupByPod, setGcGroupByPod] = useState(false)
+  const [gcDashByPod, setGcDashByPod] = useState(false)
+  const [gcPpByPod, setGcPpByPod] = useState(false)
+  const [gcImp, setGcImp] = useState<{ pw: string; err: string; busy: boolean; needPw: boolean; versions: PlanVersion[] | null; pick: string }>({ pw: '', err: '', busy: false, needPw: false, versions: null, pick: '' })
   const [opViewerAsk, setOpViewerAsk] = useState(false)
   const [opConsultantPositions, setOpConsultantPositions] = useState<string[] | null>(() => {
     try { const v = typeof window !== 'undefined' ? localStorage.getItem('op-consultant-positions') : null; return v ? JSON.parse(v) : null } catch { return null }
@@ -796,6 +813,17 @@ export default function StaffingApp() {
   useEffect(() => { loadAll() }, [])
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (tab === 'orgplanning' && opState === 'unknown') opLoad() }, [tab])
+  // GenAI Core: the Pods tab and Staff share people — reload whichever side you return to
+  const gcPrevTab = useRef(tab)
+  useEffect(() => {
+    if (!GC) return
+    const prev = gcPrevTab.current
+    gcPrevTab.current = tab
+    if (prev === tab) return
+    if (tab === 'orgplanning' && opState !== 'unknown') { opLoad(); setOpPodsState('idle') }
+    else if (prev === 'orgplanning') gcRefreshOrg()
+  }, [tab])
+  useEffect(() => { if (GC && tab === 'orgplanning' && opState === 'import' && !gcImp.versions && !gcImp.needPw && !gcImp.busy) gcImportLoadVersions() }, [tab, opState])
   useEffect(() => { if (tab === 'orgplanning' && opState === 'ready' && opSub === 'definition' && opPodsState === 'idle') opLoadPods() }, [tab, opState, opSub, opPodsState])
   // Keep the pod-link lines attached to the cards as the grid reflows.
   useEffect(() => {
@@ -820,25 +848,35 @@ export default function StaffingApp() {
     setLoadError(false)
     try {
       const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Request timed out')), 15000))
+      // GenAI Core doesn't use scenarios / milestones / org_chart / project types / utilization
+      const none = Promise.resolve({ data: [] as never[], error: null })
       const queries = Promise.all([
-        supabase.from('projects').select('*').order('created_at', { ascending: false }),
-        supabase.from('staff').select('*').order('created_at', { ascending: false }),
-        supabase.from('assignments').select('*'),
-        supabase.from('scenarios').select('*').order('created_at', { ascending: true }),
-        supabase.from('scenario_assignments').select('*'),
-        supabase.from('milestones').select('*').order('created_at', { ascending: true }),
-        supabase.from('org_chart').select('*'),
-        supabase.from('project_types').select('*').order('name', { ascending: true }),
-        supabase.from('utilization_teams').select('*').order('sort_order', { ascending: true }),
+        supabase.from(T.projects).select('*').order('created_at', { ascending: false }),
+        GC ? supabase.from(T.staff).select('*').order('name', { ascending: true }) : supabase.from(T.staff).select('*').order('created_at', { ascending: false }),
+        supabase.from(T.assignments).select('*'),
+        GC ? none : supabase.from('scenarios').select('*').order('created_at', { ascending: true }),
+        GC ? none : supabase.from('scenario_assignments').select('*'),
+        GC ? none : supabase.from('milestones').select('*').order('created_at', { ascending: true }),
+        GC ? none : supabase.from('org_chart').select('*'),
+        GC ? none : supabase.from('project_types').select('*').order('name', { ascending: true }),
+        GC ? none : supabase.from('utilization_teams').select('*').order('sort_order', { ascending: true }),
+        GC ? supabase.from('gc_pods').select('*').order('sort_order', { ascending: true, nullsFirst: false }).order('created_at', { ascending: true }) : none,
+        GC ? supabase.from('gc_versions').select('id').order('created_at', { ascending: true }).limit(1) : none,
       ])
-      const [p, s, a, sc, sa, ms, oc, pt, ut] = await Promise.race([queries, timeout])
+      const [p, s, a, sc, sa, ms, oc, pt, ut, gp, gv] = await Promise.race([queries, timeout])
+      if (GC) {
+        if (gp.error || gv.error) { setGcSetup((gp.error || gv.error)!.message); setLoading(false); return }
+        setGcSetup(null)
+        setGcPods((gp.data ?? []) as PlanPod[])
+        setGcVersionId(((gv.data ?? []) as { id: string }[])[0]?.id ?? null)
+      }
       // Core tables must load; scenario tables are optional (may not exist yet)
       if (p.error || s.error || a.error) throw (p.error || s.error || a.error)
       if (p.data) {
         // "On Hold" was retired in favour of "Paused" — migrate any lingering rows
         const onHold = p.data.filter((pr: Project) => pr.status === 'on-hold')
         if (onHold.length > 0) {
-          await supabase.from('projects').update({ status: 'paused' }).in('id', onHold.map((pr: Project) => pr.id))
+          await supabase.from(T.projects).update({ status: 'paused' }).in('id', onHold.map((pr: Project) => pr.id))
           p.data.forEach((pr: Project) => { if (pr.status === 'on-hold') pr.status = 'paused' })
         }
         setProjects(p.data)
@@ -848,7 +886,7 @@ export default function StaffingApp() {
         const today = fmt(new Date())
         const expired = s.data.filter((m: Staff) => m.ooo && m.ooo_return_date && m.ooo_return_date <= today)
         if (expired.length > 0) {
-          await supabase.from('staff').update({ ooo: false, ooo_return_date: null }).in('id', expired.map((m: Staff) => m.id))
+          await supabase.from(T.staff).update({ ooo: false, ooo_return_date: null }).in('id', expired.map((m: Staff) => m.id))
           s.data = s.data.map((m: Staff) => expired.some(e => e.id === m.id) ? { ...m, ooo: false, ooo_return_date: null } : m)
         }
         setStaff(s.data)
@@ -859,7 +897,7 @@ export default function StaffingApp() {
       if (ms.data) setMilestones(ms.data)
       if (oc.data) setOrgChart(oc.data)
       if (pt.data) setProjectTypes(pt.data)
-      if (ut.error) {
+      if (GC) { /* no utilization in GenAI Core */ } else if (ut.error) {
         // Table not created yet → show the static sheet (edits stay in this browser session)
         setUtilLocalOnly(true)
         setUtilTeams(utilSeed().map((t, i) => ({ ...t, id: `local-${i}` })))
@@ -886,7 +924,13 @@ export default function StaffingApp() {
     const start = new Date()
     const end = new Date()
     end.setDate(end.getDate() + (Number(newProject.duration_weeks) || 0) * 7)
-    const { data } = await supabase.from('projects').insert([{
+    const { data } = await supabase.from(T.projects).insert([GC ? {
+      name: newProject.name.trim(),
+      customer_codename: newProject.customer_codename.trim() || null,
+      status: newProject.status,
+      start_date: fmt(start),
+      pod_id: gcNewPod || null,
+    } : {
       name: newProject.name.trim(),
       customer_codename: newProject.customer_codename.trim() || null,
       status: newProject.status,
@@ -898,6 +942,7 @@ export default function StaffingApp() {
     }]).select().single()
     if (data) {
       setProjects([data, ...projects])
+      setGcNewPod('')
       setNewProject({ name: '', customer_codename: '', status: 'active', duration_weeks: '', is_pilot: false, is_internal: false, project_type: '' })
     }
   }
@@ -915,7 +960,7 @@ export default function StaffingApp() {
     setRenameProjectId(null)
     const current = projects.find(p => p.id === id)
     if (!name || !current || current.name === name) return
-    const { data } = await supabase.from('projects').update({ name }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ name }).eq('id', id).select().single()
     if (data) setProjects(projects.map(p => p.id === id ? data : p))
   }
   async function saveProject(id: string) {
@@ -923,7 +968,12 @@ export default function StaffingApp() {
     const start = projects.find(p => p.id === id)?.start_date ?? fmt(new Date())
     const end = new Date(start)
     end.setDate(end.getDate() + (Number(editProject.duration_weeks) || 0) * 7)
-    const updates = {
+    const updates = GC ? {
+      // GenAI Core has no end date / duration / pilot / internal
+      name: editProject.name.trim(),
+      customer_codename: editProject.customer_codename.trim() || null,
+      status: editProject.status,
+    } : {
       name: editProject.name.trim(),
       customer_codename: editProject.customer_codename.trim() || null,
       status: editProject.status,
@@ -932,7 +982,7 @@ export default function StaffingApp() {
       is_internal: editProject.is_internal,
     }
     const prevStatus = projects.find(p => p.id === id)?.status
-    const { data } = await supabase.from('projects').update(updates).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update(updates).eq('id', id).select().single()
     if (data) {
       setProjects(projects.map(p => p.id === id ? data : p))
       setEditingProjectId(null)
@@ -946,7 +996,7 @@ export default function StaffingApp() {
 
   async function updateProjectStatus(id: string, status: string) {
     const prevStatus = projects.find(p => p.id === id)?.status
-    const { data } = await supabase.from('projects').update({ status }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ status }).eq('id', id).select().single()
     if (data) {
       setProjects(projects.map(p => p.id === id ? data : p))
       const assignedCount = assignments.filter(a => a.project_id === id).length
@@ -964,7 +1014,7 @@ export default function StaffingApp() {
   async function clearAllAssignments() {
     setConfirmClearAll(false)
     if (assignments.length === 0) return
-    const { error } = await supabase.from('assignments').delete().neq('id', '00000000-0000-0000-0000-000000000000')
+    const { error } = await supabase.from(T.assignments).delete().neq('id', '00000000-0000-0000-0000-000000000000')
     if (error) { console.error('clearAllAssignments failed', error); return }
     setAssignments([])
   }
@@ -973,23 +1023,23 @@ export default function StaffingApp() {
     setConfirmClearInactive(false)
     const inactiveProjectIds = projects.filter(p => INACTIVE_STATUSES.includes(p.status)).map(p => p.id)
     if (inactiveProjectIds.length === 0) return
-    const { error } = await supabase.from('assignments').delete().in('project_id', inactiveProjectIds)
+    const { error } = await supabase.from(T.assignments).delete().in('project_id', inactiveProjectIds)
     if (error) { console.error('clearInactiveStaffing failed', error); return }
     setAssignments(prev => prev.filter(a => !inactiveProjectIds.includes(a.project_id)))
   }
 
   async function toggleProjectFlag(id: string, flagged: boolean) {
-    const { data } = await supabase.from('projects').update({ flagged }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ flagged }).eq('id', id).select().single()
     if (data) setProjects(projects.map(p => p.id === id ? data : p))
   }
 
   async function updateProjectPilot(id: string, is_pilot: boolean) {
-    const { data } = await supabase.from('projects').update({ is_pilot }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ is_pilot }).eq('id', id).select().single()
     if (data) setProjects(projects.map(p => p.id === id ? data : p))
   }
 
   async function updateProjectInternal(id: string, is_internal: boolean) {
-    const { data } = await supabase.from('projects').update({ is_internal }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ is_internal }).eq('id', id).select().single()
     if (data) setProjects(projects.map(p => p.id === id ? data : p))
   }
 
@@ -1001,7 +1051,7 @@ export default function StaffingApp() {
     return [...names].sort((a, b) => a.localeCompare(b))
   }
   async function updateProjectType(id: string, project_type: string | null) {
-    const { data } = await supabase.from('projects').update({ project_type }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ project_type }).eq('id', id).select().single()
     if (data) setProjects(prev => prev.map(p => p.id === id ? data : p))
   }
   // Creates the type if new (case-insensitive match reuses the existing one); returns the canonical name
@@ -1032,7 +1082,7 @@ export default function StaffingApp() {
       const { data } = await supabase.from('project_types').insert([{ name }]).select().single()
       if (data) setProjectTypes(prev => [...prev, data])
     }
-    await supabase.from('projects').update({ project_type: name }).eq('project_type', oldName)
+    await supabase.from(T.projects).update({ project_type: name }).eq('project_type', oldName)
     setProjects(prev => prev.map(p => p.project_type === oldName ? { ...p, project_type: name } : p))
   }
   async function deleteProjectType(name: string) {
@@ -1041,7 +1091,7 @@ export default function StaffingApp() {
     await supabase.from('project_types').delete().eq('name', name)
     setProjectTypes(prev => prev.filter(t => t.name !== name))
     if (inUse > 0) {
-      await supabase.from('projects').update({ project_type: null }).eq('project_type', name)
+      await supabase.from(T.projects).update({ project_type: null }).eq('project_type', name)
       setProjects(prev => prev.map(p => p.project_type === name ? { ...p, project_type: null } : p))
     }
   }
@@ -1158,19 +1208,21 @@ export default function StaffingApp() {
   }
 
   async function updateProjectEmoji(id: string, emoji: string | null) {
-    const { data } = await supabase.from('projects').update({ emoji }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ emoji }).eq('id', id).select().single()
     if (data) setProjects(projects.map(p => p.id === id ? data : p))
   }
 
   async function deleteProject(id: string) {
-    await supabase.from('projects').delete().eq('id', id)
+    await supabase.from(T.projects).delete().eq('id', id)
     setProjects(projects.filter(p => p.id !== id))
     setAssignments(assignments.filter(a => a.project_id !== id))
   }
 
   async function addStaff() {
     if (!newStaff.name.trim()) return
-    const { data } = await supabase.from('staff').insert([{
+    if (GC && !gcVersionId) { alert('Set up the org first: open the Pods tab and copy the final version from Org planning.'); return }
+    const { data } = await supabase.from(T.staff).insert([{
+      ...(GC ? { version_id: gcVersionId } : {}),
       name: newStaff.name.trim(),
       position: newStaff.position || null,
       ooo: newStaff.ooo,
@@ -1190,7 +1242,7 @@ export default function StaffingApp() {
   async function saveStaff(id: string) {
     if (!editStaff.name.trim()) return
     const updates = { name: editStaff.name.trim(), position: editStaff.position || null, ooo: editStaff.ooo, ooo_return_date: editStaff.ooo_return_date || null, flex_notes: editStaff.flex_notes.trim() || null, slack_user_id: editStaff.slack_user_id.trim() || null }
-    const { data } = await supabase.from('staff').update(updates).eq('id', id).select().single()
+    const { data } = await supabase.from(T.staff).update(updates).eq('id', id).select().single()
     if (data) {
       setStaff(staff.map(s => s.id === id ? data : s))
       setEditingStaffId(null)
@@ -1198,7 +1250,16 @@ export default function StaffingApp() {
   }
 
   async function deleteStaff(id: string) {
-    await supabase.from('staff').delete().eq('id', id)
+    if (GC) {
+      // The person is also on the org chart: move their reports up to their manager first
+      const me = gcById.get(id)
+      const reports = gcPeople.filter(p => p.parent_id === id)
+      if (reports.length) {
+        await supabase.from(T.staff).update({ parent_id: me?.parent_id ?? null }).in('id', reports.map(r => r.id))
+        setStaff(prev => prev.map(p => (p as GcPerson).parent_id === id ? { ...p, parent_id: me?.parent_id ?? null } as Staff : p))
+      }
+    }
+    await supabase.from(T.staff).delete().eq('id', id)
     setStaff(staff.filter(s => s.id !== id))
     setAssignments(assignments.filter(a => a.staff_id !== id))
   }
@@ -1209,7 +1270,7 @@ export default function StaffingApp() {
       a => a.project_id === newAssignment.project_id && a.staff_id === newAssignment.staff_id
     )
     if (alreadyAssigned) return
-    const { data } = await supabase.from('assignments').insert([newAssignment]).select().single()
+    const { data } = await supabase.from(T.assignments).insert([newAssignment]).select().single()
     if (data) {
       setAssignments([...assignments, data])
       setNewAssignment({ project_id: '', staff_id: '', assignment_role: '' })
@@ -1232,7 +1293,7 @@ export default function StaffingApp() {
       return { line: i + 2, name: cols[nameIdx], position: positionIdx !== -1 ? cols[positionIdx] || null : null }
     }).filter(r => r.name)
 
-    const invalid = rows.filter(r => r.position && !VALID_POSITIONS.includes(r.position))
+    const invalid = rows.filter(r => r.position && !staffPositions.includes(r.position))
     if (invalid.length > 0) {
       setCsvErrors(invalid.map(r => `Row ${r.line} — "${r.name}" has invalid position: "${r.position}"`))
       e.target.value = ''
@@ -1242,10 +1303,10 @@ export default function StaffingApp() {
     for (const row of rows) {
       const existing = staff.find(s => s.name.toLowerCase() === row.name.toLowerCase())
       if (existing) {
-        const { data } = await supabase.from('staff').update({ position: row.position }).eq('id', existing.id).select().single()
+        const { data } = await supabase.from(T.staff).update({ position: row.position }).eq('id', existing.id).select().single()
         if (data) setStaff(prev => prev.map(s => s.id === existing.id ? data : s))
       } else {
-        const { data } = await supabase.from('staff').insert([{ name: row.name, position: row.position }]).select().single()
+        const { data } = await supabase.from(T.staff).insert([{ name: row.name, position: row.position, ...(GC ? { version_id: gcVersionId } : {}) }]).select().single()
         if (data) setStaff(prev => [data, ...prev])
       }
     }
@@ -1268,7 +1329,10 @@ export default function StaffingApp() {
     URL.revokeObjectURL(url)
   }
   function exportProjectsCSV(includeCompleted: boolean) {
-    const header = [
+    const header = GC ? [
+      'id', 'name', 'customer_codename', 'pod', 'pod_lead', 'status', 'start_date',
+      'flagged', 'emoji', 'weekly_target', 'staff_assigned',
+    ] : [
       'id', 'name', 'customer_codename', 'status', 'start_date', 'end_date',
       'flagged', 'emoji', 'is_pilot', 'is_internal', 'project_type', 'weekly_target', 'staff_assigned',
     ]
@@ -1287,7 +1351,10 @@ export default function StaffingApp() {
           .filter(Boolean)
           .sort((a, b) => a!.localeCompare(b!))
           .join('; ')
-        rows.push([
+        rows.push(GC ? [
+          p.id, p.name, p.customer_codename, gcPodName(p.pod_id), gcPodLead(p.pod_id)?.name ?? '', p.status, p.start_date,
+          p.flagged, p.emoji, p.weekly_target, staffAssigned,
+        ] : [
           p.id, p.name, p.customer_codename, p.status, p.start_date, p.end_date,
           p.flagged, p.emoji, p.is_pilot, p.is_internal, p.project_type, p.weekly_target, staffAssigned,
         ])
@@ -1297,7 +1364,7 @@ export default function StaffingApp() {
   }
   function exportStaffCSV() {
     const header = [
-      'id', 'name', 'position', 'ooo', 'ooo_return_date', 'flexed',
+      'id', 'name', 'position', ...(GC ? ['pod'] : []), 'ooo', 'ooo_return_date', 'flexed',
       'onboarding', 'flex_notes', 'emoji', 'slack_user_id',
     ]
     const rows: (string | number | boolean | null)[][] = [header]
@@ -1305,7 +1372,7 @@ export default function StaffingApp() {
       .sort((a, b) => a.name.localeCompare(b.name))
       .forEach(s => {
         rows.push([
-          s.id, s.name, s.position, s.ooo, s.ooo_return_date, s.flexed,
+          s.id, s.name, s.position, ...(GC ? [gcPodOfStaff(s.id)?.name ?? ''] : []), s.ooo, s.ooo_return_date, s.flexed,
           s.onboarding, s.flex_notes, s.emoji, s.slack_user_id,
         ])
       })
@@ -1509,17 +1576,17 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
   }
 
   async function setStaffZone(id: string, zone: 'unassigned' | 'flexed' | 'ooo' | 'onboarding') {
-    const { data } = await supabase.from('staff').update({ flexed: zone === 'flexed', ooo: zone === 'ooo', onboarding: zone === 'onboarding' }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.staff).update({ flexed: zone === 'flexed', ooo: zone === 'ooo', onboarding: zone === 'onboarding' }).eq('id', id).select().single()
     if (data) setStaff(prev => prev.map(s => s.id === id ? data : s))
   }
 
   async function updateAssignmentRole(id: string, role: string) {
-    const { data } = await supabase.from('assignments').update({ assignment_role: role || null }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.assignments).update({ assignment_role: role || null }).eq('id', id).select().single()
     if (data) setAssignments(prev => prev.map(a => a.id === id ? data : a))
   }
 
   async function removeAssignment(id: string) {
-    await supabase.from('assignments').delete().eq('id', id)
+    await supabase.from(T.assignments).delete().eq('id', id)
     setAssignments(assignments.filter(a => a.id !== id))
   }
 
@@ -1588,12 +1655,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
 
   async function applyScenarioToLive(scenarioId: string) {
     // Replace all live assignments with this scenario's assignments
-    await supabase.from('assignments').delete().neq('id', '00000000-0000-0000-0000-000000000000')
+    await supabase.from(T.assignments).delete().neq('id', '00000000-0000-0000-0000-000000000000')
     const sas = scenarioAssignments.filter(sa => sa.scenario_id === scenarioId)
     let inserted: Assignment[] = []
     if (sas.length > 0) {
       const rows = sas.map(sa => ({ project_id: sa.project_id, staff_id: sa.staff_id, assignment_role: sa.assignment_role }))
-      const { data } = await supabase.from('assignments').insert(rows).select()
+      const { data } = await supabase.from(T.assignments).insert(rows).select()
       if (data) inserted = data
     }
     setAssignments(inserted)
@@ -1628,17 +1695,17 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
     if (!a || a.project_id === projectId) return
     const dup = assignments.some(x => x.id !== id && x.project_id === projectId && x.staff_id === a.staff_id)
     if (dup) return
-    const { data } = await supabase.from('assignments').update({ project_id: projectId }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.assignments).update({ project_id: projectId }).eq('id', id).select().single()
     if (data) setAssignments(prev => prev.map(x => x.id === id ? data : x))
   }
 
   async function updateStaffEmoji(id: string, emoji: string | null) {
-    const { data } = await supabase.from('staff').update({ emoji }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.staff).update({ emoji }).eq('id', id).select().single()
     if (data) setStaff(prev => prev.map(s => s.id === id ? data : s))
   }
 
   async function clearStaffOOO(staffId: string) {
-    const { data } = await supabase.from('staff').update({ ooo: false, ooo_return_date: null }).eq('id', staffId).select().single()
+    const { data } = await supabase.from(T.staff).update({ ooo: false, ooo_return_date: null }).eq('id', staffId).select().single()
     if (data) setStaff(prev => prev.map(s => s.id === staffId ? data : s))
   }
 
@@ -1659,7 +1726,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
 
   async function updateWeeklyTarget(id: string, raw: string) {
     const n = raw.trim() === '' ? null : Math.max(0, Math.floor(Number(raw)) || 0)
-    const { data } = await supabase.from('projects').update({ weekly_target: n }).eq('id', id).select().single()
+    const { data } = await supabase.from(T.projects).update({ weekly_target: n }).eq('id', id).select().single()
     if (data) setProjects(prev => prev.map(p => p.id === id ? data : p))
     setWeeklyDrafts(prev => { const c = { ...prev }; delete c[id]; return c })
   }
@@ -1673,7 +1740,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       setMilestones(prev => prev.filter(m => !activeIds.includes(m.project_id)))
     }
     if (opts.targets) {
-      await supabase.from('projects').update({ weekly_target: null }).in('id', activeIds)
+      await supabase.from(T.projects).update({ weekly_target: null }).in('id', activeIds)
       setProjects(prev => prev.map(p => activeIds.includes(p.id) ? { ...p, weekly_target: null } : p))
       setWeeklyDrafts({})
     }
@@ -1714,30 +1781,73 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
 
   // --- Org planning (all data goes through /api/org-planning, which checks the planning password) ---
   async function opApi(body: Record<string, unknown>) {
-    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ versionId: opVersionRef.current, ...body }) })
+    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ versionId: opVersionRef.current, ...(GC ? { scope: 'gc' } : {}), ...body }) })
     const data = await res.json().catch(() => ({}))
     if (res.status === 401 && body.action !== 'unlock') { setOpState('locked'); throw new Error('locked') }
     if (!res.ok) { if (String(data.error ?? '').startsWith('setup:')) { setOpSetupMsg(data.error.slice(6).trim()); setOpState('setup') } else alert(data.error ?? 'Something went wrong'); throw new Error(data.error) }
     return data
   }
+  // GenAI Core: Staff tab and the Pods tab share gc_people / gc_pods — refresh after switching tabs
+  async function gcRefreshOrg() {
+    if (!GC) return
+    const [s, gp, gv] = await Promise.all([
+      supabase.from(T.staff).select('*').order('name', { ascending: true }),
+      supabase.from('gc_pods').select('*').order('sort_order', { ascending: true, nullsFirst: false }).order('created_at', { ascending: true }),
+      supabase.from('gc_versions').select('id').order('created_at', { ascending: true }).limit(1),
+    ])
+    if (s.data) setStaff(s.data)
+    if (gp.data) setGcPods(gp.data as PlanPod[])
+    if (gv.data) setGcVersionId((gv.data as { id: string }[])[0]?.id ?? null)
+  }
+  // One-time copy of the Org planning "final version" into GenAI Core (needs the planning password)
+  async function gcImportLoadVersions() {
+    setGcImp(x => ({ ...x, err: '', busy: true }))
+    const res = await fetch('/api/org-planning')
+    const data = await res.json().catch(() => ({}))
+    if (res.status === 401) { setGcImp(x => ({ ...x, busy: false, versions: null, needPw: true })); return }
+    if (!res.ok) { setGcImp(x => ({ ...x, busy: false, err: String(data.error ?? 'Could not load Org planning') })); return }
+    const vs = (data.versions ?? []) as PlanVersion[]
+    const pick = vs.find(v => /final/i.test(v.name))?.id ?? vs[vs.length - 1]?.id ?? ''
+    setGcImp(x => ({ ...x, busy: false, needPw: false, versions: vs, pick }))
+  }
+  async function gcImportUnlock() {
+    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'unlock', password: gcImp.pw }) })
+    if (!res.ok) { setGcImp(x => ({ ...x, err: 'Wrong password' })); return }
+    setGcImp(x => ({ ...x, pw: '' }))
+    gcImportLoadVersions()
+  }
+  async function gcImportRun() {
+    const v = gcImp.versions?.find(x => x.id === gcImp.pick)
+    if (!v || !confirm(`Copy "${v.name}" from Org planning into GenAI Core?\n\nOnly people on its chart are copied, plus pods, links and targets. This happens once — after that you edit the org here.`)) return
+    setGcImp(x => ({ ...x, busy: true, err: '' }))
+    try {
+      await opApi({ action: 'gcImport', sourceId: v.id })
+      await opLoad()
+      await gcRefreshOrg()
+      setGcImp(x => ({ ...x, busy: false }))
+    } catch (e) {
+      setGcImp(x => ({ ...x, busy: false, err: e instanceof Error ? e.message : String(e) }))
+    }
+  }
   async function opLoad(versionId?: string) {
     let wanted = versionId ?? opVersionRef.current
-    if (!wanted) { try { wanted = localStorage.getItem('op-version') ?? '' } catch {} }
-    const res = await fetch('/api/org-planning' + (wanted ? `?version=${encodeURIComponent(wanted)}` : ''))
+    if (!wanted && !GC) { try { wanted = localStorage.getItem('op-version') ?? '' } catch {} }
+    const res = await fetch('/api/org-planning' + (GC ? '?scope=gc' : wanted ? `?version=${encodeURIComponent(wanted)}` : ''))
     const data = await res.json().catch(() => ({}))
     if (res.status === 401) { setOpState('locked'); return }
     if (!res.ok) { setOpSetupMsg(String(data.error ?? '').replace(/^setup:\s*/, '')); setOpState('setup'); return }
+    if (GC && data.needsImport) { setOpPeople([]); setOpState('import'); return }
     if (data.versionId !== opVersionRef.current) setOpCollapsed({})
     opVersionRef.current = data.versionId ?? ''
     setOpVersionId(data.versionId ?? '')
-    try { localStorage.setItem('op-version', data.versionId ?? '') } catch {}
+    if (!GC) { try { localStorage.setItem('op-version', data.versionId ?? '') } catch {} }
     setOpVersions(data.versions ?? [])
     setOpPeople(data.people ?? [])
     setOpState('ready')
     opLoadTargets()
   }
   async function opLoadTargets() {
-    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'targets' }) })
+    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'targets', ...(GC ? { scope: 'gc' } : {}) }) })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) { setOpTargetsSetup(String(data.error ?? 'Could not load targets').replace(/^(targets-)?setup:\s*/, '')); return }
     setOpTargetsSetup(null)
@@ -1946,7 +2056,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
   // --- Pods definition ---
   async function opLoadPods() {
     setOpPodsState('loading')
-    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pods' }) })
+    const res = await fetch('/api/org-planning', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pods', ...(GC ? { scope: 'gc' } : {}) }) })
     const data = await res.json().catch(() => ({}))
     if (res.status === 401) { setOpState('locked'); setOpPodsState('idle'); return }
     if (!res.ok) { setOpPodsSetupMsg(String(data.error ?? '').replace(/^(pods-)?setup:\s*/, '')); setOpPodsState('setup'); return }
@@ -2185,7 +2295,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       const val = (slackIdInputs[person.id] ?? '').trim()
       if (val) {
         override[person.id] = val
-        const { data } = await supabase.from('staff').update({ slack_user_id: val }).eq('id', person.id).select().single()
+        const { data } = await supabase.from(T.staff).update({ slack_user_id: val }).eq('id', person.id).select().single()
         if (data) setStaff(prev => prev.map(s => s.id === person.id ? data : s))
       }
     }
@@ -2306,7 +2416,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       const val = raw.trim()
       if (!val) continue
       override[id] = val
-      const { data } = await supabase.from('staff').update({ slack_user_id: val }).eq('id', id).select().single()
+      const { data } = await supabase.from(T.staff).update({ slack_user_id: val }).eq('id', id).select().single()
       if (data) setStaff(prev => prev.map(s => s.id === id ? data : s))
     }
     const built = buildStaffingUpdate('send', override)
@@ -2347,7 +2457,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       const val = raw.trim()
       if (val) {
         override[id] = val
-        const { data } = await supabase.from('staff').update({ slack_user_id: val }).eq('id', id).select().single()
+        const { data } = await supabase.from(T.staff).update({ slack_user_id: val }).eq('id', id).select().single()
         if (data) setStaff(prev => prev.map(s => s.id === id ? data : s))
       }
     }
@@ -2463,7 +2573,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
         const v = (leadIdInputs[l.id] ?? '').trim()
         if (v) {
           override[l.id] = v
-          const { data } = await supabase.from('staff').update({ slack_user_id: v }).eq('id', l.id).select().single()
+          const { data } = await supabase.from(T.staff).update({ slack_user_id: v }).eq('id', l.id).select().single()
           if (data) setStaff(prev => prev.map(s => s.id === l.id ? data : s))
         }
       }
@@ -2547,6 +2657,60 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
     return true
   }
 
+  // Positions: Code Pod's fixed list; GenAI Core also allows whatever the org chart uses
+  const staffPositions = GC ? [...new Set([...VALID_POSITIONS, ...staff.map(s => s.position).filter((x): x is string => !!x)])] : VALID_POSITIONS
+  // ---- GenAI Core pods ----
+  // People come from the org chart (gc_people): pod = nearest manager-or-self team that is a pod; pod lead = that pod's
+  // shallowest person on the chart (exact team name first, else a combined name like "Code/Safety").
+  type GcPerson = Staff & { parent_id?: string | null; team_name?: string | null; in_chart?: boolean }
+  const gcPeople = staff as GcPerson[]
+  const gcById = new Map(gcPeople.map(p => [p.id, p]))
+  const gcParent = (p: GcPerson) => (p.in_chart && p.parent_id && gcById.get(p.parent_id)?.in_chart ? gcById.get(p.parent_id)! : null)
+  const gcDepth = (p: GcPerson) => { let d = 0, cur = gcParent(p); const seen = new Set([p.id]); while (cur && !seen.has(cur.id)) { seen.add(cur.id); d++; cur = gcParent(cur) } return d }
+  const gcTokens = (t: string) => t.toLowerCase().split(/\s*(?:\/|&|\+|,|\band\b)\s*/).map(x => x.trim()).filter(Boolean)
+  const gcPodByName = (team: string | null | undefined, allowParts: boolean) => {
+    if (!team) return null
+    const t = team.trim().toLowerCase()
+    return gcPods.find(pd => pd.name.trim().toLowerCase() === t) ?? (allowParts ? gcPods.find(pd => gcTokens(team).includes(pd.name.trim().toLowerCase())) ?? null : null)
+  }
+  function gcPodOfStaff(staffId: string): PlanPod | null {
+    if (!GC) return null
+    const p = gcById.get(staffId)
+    if (!p || !p.in_chart) return null
+    let cur: GcPerson | null = p
+    let fallback: PlanPod | null = null
+    const seen = new Set<string>()
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      const exact = gcPodByName(cur.team_name, false)
+      if (exact) return exact
+      if (!fallback) fallback = gcPodByName(cur.team_name, true)
+      cur = gcParent(cur)
+    }
+    return fallback
+  }
+  function gcPodLead(podId: string | null | undefined): GcPerson | null {
+    const pod = gcPods.find(pd => pd.id === podId)
+    if (!pod) return null
+    const name = pod.name.trim().toLowerCase()
+    const onChart = gcPeople.filter(p => p.in_chart && p.team_name)
+    const pick = (list: GcPerson[]) => list.sort((a, b) => gcDepth(a) - gcDepth(b))[0] ?? null
+    return pick(onChart.filter(p => p.team_name!.trim().toLowerCase() === name)) ?? pick(onChart.filter(p => gcTokens(p.team_name!).includes(name)))
+  }
+  const gcPodName = (podId: string | null | undefined) => gcPods.find(pd => pd.id === podId)?.name ?? ''
+  const gcPodRank = (podId: string | null | undefined) => { const i = gcPods.findIndex(pd => pd.id === podId); return i < 0 ? 1e6 : i }
+  // Pod order for grouping: the pods in their saved order, then "No pod"
+  const gcPodGroups = <X,>(items: X[], podOf: (x: X) => string | null | undefined) => {
+    const groups = gcPods.map(pd => ({ id: pd.id as string | null, name: pd.name, items: items.filter(x => podOf(x) === pd.id) }))
+    const none = items.filter(x => !gcPods.some(pd => pd.id === podOf(x)))
+    return [...groups, { id: null, name: 'No pod', items: none }].filter(g => g.items.length > 0)
+  }
+  async function updateProjectPod(id: string, podId: string | null) {
+    setProjects(prev => prev.map(p => p.id === id ? { ...p, pod_id: podId } : p))
+    const { error } = await supabase.from(T.projects).update({ pod_id: podId }).eq('id', id)
+    if (error) { alert(`Couldn't save the pod: ${error.message}`); loadAll() }
+  }
+
   function sortedProjects(list: Project[]) {
     const { col, dir } = projectSort
     const mult = dir === 'az' ? 1 : -1
@@ -2557,6 +2721,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       else if (col === 'customer') { valA = a.customer_codename ?? ''; valB = b.customer_codename ?? '' }
       else if (col === 'lead')     { valA = projectLeadInfo(a).people.map(x => x.name).join(', ') || '\uffff'; valB = projectLeadInfo(b).people.map(x => x.name).join(', ') || '\uffff' }
       else if (col === 'type')     { valA = a.project_type ?? '\uffff'; valB = b.project_type ?? '\uffff' }
+      else if (col === 'pod')      { valA = gcPodName(a.pod_id) || '\uffff'; valB = gcPodName(b.pod_id) || '\uffff' }
+      else if (col === 'podlead')  { valA = gcPodLead(a.pod_id)?.name ?? '\uffff'; valB = gcPodLead(b.pod_id)?.name ?? '\uffff' }
       else if (col === 'status')   { valA = statusRank(a.status); valB = statusRank(b.status) }
       else if (col === 'start')    { valA = a.start_date ?? ''; valB = b.start_date ?? '' }
       else if (col === 'end')      { valA = a.end_date ?? ''; valB = b.end_date ?? '' }
@@ -2610,7 +2776,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     type="checkbox"
                     checked={!!visibleStatuses[o.value]}
                     onChange={e => setVisibleStatuses(prev => ({ ...prev, [o.value]: e.target.checked }))}
-                    className="accent-[#193a29] w-4 h-4"
+                    className="accent-[var(--accent)] w-4 h-4"
                   />
                   {o.label}
                 </label>
@@ -2639,8 +2805,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
     return roleColors[hash % roleColors.length]
   }
 
-  const inputClass = 'bg-gray-800 border border-gray-700 text-gray-100 placeholder-gray-500 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#193a29] focus:border-transparent'
-  const inputSmClass = 'bg-gray-800 border border-gray-700 text-gray-100 placeholder-gray-500 rounded px-2 py-1 text-sm focus:outline-none focus:ring-1 focus:ring-[#193a29] focus:border-transparent w-full'
+  const inputClass = 'bg-gray-800 border border-gray-700 text-gray-100 placeholder-gray-500 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent)] focus:border-transparent'
+  const inputSmClass = 'bg-gray-800 border border-gray-700 text-gray-100 placeholder-gray-500 rounded px-2 py-1 text-sm focus:outline-none focus:ring-1 focus:ring-[var(--accent)] focus:border-transparent w-full'
   const selectSmClass = inputSmClass + ' cursor-pointer'
   const selectClass = inputClass + ' cursor-pointer'
   const btnPrimary = 'text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors hover:brightness-125'
@@ -2755,7 +2921,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                   </>
                                 ) : (
                                   <>
-                                    <input type="checkbox" checked={m.done} onChange={e => toggleMilestone(m.id, e.target.checked)} className="accent-[#193a29] w-4 h-4 shrink-0" />
+                                    <input type="checkbox" checked={m.done} onChange={e => toggleMilestone(m.id, e.target.checked)} className="accent-[var(--accent)] w-4 h-4 shrink-0" />
                                     <span
                                       onClick={() => startEditMilestone(m)}
                                       title="Click to edit"
@@ -2999,11 +3165,11 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     <button className={btnCancel} onClick={() => { setPendingDrop(null); setDropRole('') }}>Cancel</button>
                     <button
                       className={btnPrimary}
-                      style={{ backgroundColor: '#193a29' }}
+                      style={{ backgroundColor: 'var(--accent)' }}
                       onClick={async () => {
                         const already = assignments.some(a => a.project_id === pendingDrop.projectId && a.staff_id === pendingDrop.staffId)
                         if (!already) {
-                          const { data } = await supabase.from('assignments').insert([{
+                          const { data } = await supabase.from(T.assignments).insert([{
                             project_id: pendingDrop.projectId,
                             staff_id: pendingDrop.staffId,
                             assignment_role: dropRole || null,
@@ -3012,7 +3178,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         }
                         const member = staff.find(s => s.id === pendingDrop.staffId)
                         if (member?.flexed || member?.onboarding) {
-                          const { data } = await supabase.from('staff').update({ flexed: false, onboarding: false }).eq('id', pendingDrop.staffId).select().single()
+                          const { data } = await supabase.from(T.staff).update({ flexed: false, onboarding: false }).eq('id', pendingDrop.staffId).select().single()
                           if (data) setStaff(prev => prev.map(s => s.id === pendingDrop.staffId ? data : s))
                         }
                         setPendingDrop(null)
@@ -3055,9 +3221,9 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       <button className={btnCancel} onClick={() => { setPendingMove(null); setDropRole('') }}>Cancel</button>
                       <button
                         className={btnPrimary}
-                        style={{ backgroundColor: '#193a29' }}
+                        style={{ backgroundColor: 'var(--accent)' }}
                         onClick={async () => {
-                          const { data } = await supabase.from('assignments').update({ project_id: pendingMove.projectId, assignment_role: dropRole || null }).eq('id', pendingMove.assignmentId).select().single()
+                          const { data } = await supabase.from(T.assignments).update({ project_id: pendingMove.projectId, assignment_role: dropRole || null }).eq('id', pendingMove.assignmentId).select().single()
                           if (data) setAssignments(prev => prev.map(a => a.id === pendingMove.assignmentId ? data : a))
                           setPendingMove(null)
                           setDropRole('')
@@ -3125,7 +3291,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
           <button
             onClick={loadAll}
             className="text-white px-5 py-2 rounded-lg text-sm font-medium transition-colors hover:brightness-125"
-            style={{ backgroundColor: '#193a29' }}
+            style={{ backgroundColor: 'var(--accent)' }}
           >
             Retry
           </button>
@@ -3135,19 +3301,49 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
     )
   }
 
+  if (GC && gcSetup) {
+    return (
+      <div className="min-h-screen bg-gray-950 text-gray-100 flex items-center justify-center px-6">
+        <div className="max-w-lg w-full bg-gray-900 border border-gray-800 rounded-2xl p-6">
+          <p className="text-gray-100 font-semibold mb-1">GenAI Core needs a one-time database setup</p>
+          <p className="text-sm text-gray-400 mb-3">Run <code className="text-gray-200">supabase/genai-core.sql</code> (in the app&apos;s repo) in Supabase → SQL editor, then retry.</p>
+          <p className="text-xs text-gray-600 mb-4 break-words">Details: {gcSetup}</p>
+          <div className="flex gap-2">
+            <button onClick={loadAll} className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }}>Retry</button>
+            {onSwitchWorkspace && <button onClick={onSwitchWorkspace} className={btnCancel}>Back to workspaces</button>}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="min-h-screen bg-gray-950 text-gray-100">
       <div style={{ transform: `rotate(${logoSpins * 360}deg)`, transition: 'transform 1s ease-in-out' }}>
-      <div className="border-b px-8 py-5 flex items-center justify-between" style={{ borderColor: '#193a29' }}>
+      <div className="border-b px-8 py-5 flex items-center justify-between" style={{ borderColor: 'var(--accent)' }}>
         <div className="flex items-center gap-3">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/logo.png"
-            alt="Code Pod logo"
-            onClick={() => setLogoSpins(n => n + 1)}
-            className="h-10 w-auto shrink-0 cursor-pointer hover:scale-110 active:scale-95 transition-transform select-none"
-          />
-          <h1 className="text-xl font-semibold text-gray-100 tracking-tight">Code Pod Project Manager</h1>
+          {GC ? (
+            <>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/genai-mark.png" alt="GenAI Core logo" onClick={() => setLogoSpins(n => n + 1)} className="genai-logo-light h-10 w-auto shrink-0 cursor-pointer hover:scale-110 active:scale-95 transition-transform select-none" />
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/genai-mark-white.png" alt="GenAI Core logo" onClick={() => setLogoSpins(n => n + 1)} className="genai-logo-dark h-10 w-auto shrink-0 cursor-pointer hover:scale-110 active:scale-95 transition-transform select-none" />
+            </>
+          ) : (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src="/logo.png"
+              alt="Code Pod logo"
+              onClick={() => setLogoSpins(n => n + 1)}
+              className="h-10 w-auto shrink-0 cursor-pointer hover:scale-110 active:scale-95 transition-transform select-none"
+            />
+          )}
+          <h1 className="text-xl font-semibold text-gray-100 tracking-tight">{GC ? 'GenAI Core Project Manager' : 'Code Pod Project Manager'}</h1>
+          {GC && onSwitchWorkspace && (
+            <button onClick={onSwitchWorkspace} className="ml-2 text-xs px-2.5 py-1 rounded-lg border border-gray-700 text-gray-400 hover:text-gray-100 hover:border-gray-500" title="Go back to the workspace picker">
+              ⇄ Switch workspace
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-1 bg-gray-900 rounded-lg p-1">
           {(['dark', 'system', 'light'] as const).map(t => (
@@ -3157,7 +3353,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               className={`px-3 py-1 rounded-md text-xs font-medium capitalize transition-all ${
                 theme === t ? 'text-white' : 'text-gray-500 hover:text-gray-300'
               }`}
-              style={theme === t ? { backgroundColor: '#193a29' } : {}}
+              style={theme === t ? { backgroundColor: 'var(--accent)' } : {}}
             >
               {t === 'dark' ? '🌙' : t === 'light' ? '☀️' : '⚙️'} {t}
             </button>
@@ -3168,7 +3364,14 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
       <div className={`${tab === 'orgchart' || tab === 'orgplanning' ? 'max-w-none' : tab === 'consolidated' || tab === 'utilization' ? 'max-w-[1720px]' : tab === 'projects' ? 'max-w-6xl' : 'max-w-4xl'} mx-auto px-8 py-8`}>
         {/* Tabs */}
         <div className="flex flex-wrap gap-1 mb-8 bg-gray-900 rounded-xl p-1 w-fit max-w-full">
-          {([
+          {(GC ? [
+            { key: 'dashboard', label: 'Dashboard' },
+            { key: 'projects', label: 'Projects' },
+            { key: 'staff', label: 'Staff' },
+            { key: 'assignments', label: 'Assignments' },
+            { key: 'milestones', label: 'Production Plan' },
+            { key: 'orgplanning', label: 'Pods' },
+          ] as const : [
             { key: 'dashboard', label: 'Dashboard' },
             { key: 'projects', label: 'Projects' },
             { key: 'staff', label: 'Staff' },
@@ -3186,7 +3389,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               className={`px-5 py-2 text-sm font-medium rounded-lg transition-all ${
                 tab === key ? 'text-white shadow' : 'text-gray-400 hover:text-gray-200'
               }`}
-              style={tab === key ? { backgroundColor: '#193a29' } : {}}
+              style={tab === key ? { backgroundColor: 'var(--accent)' } : {}}
             >
               {label}
             </button>
@@ -3225,6 +3428,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   <option value="paused">Paused</option>
                   <option value="completed">Completed</option>
                 </select>
+                {GC ? (
+                  <select className={selectClass} value={gcNewPod} onChange={e => setGcNewPod(e.target.value)}>
+                    <option value="">Pod…</option>
+                    {gcPods.map(pd => <option key={pd.id} value={pd.id}>{pd.name}</option>)}
+                  </select>
+                ) : <>
                 <input
                   className={inputClass}
                   type="number"
@@ -3245,14 +3454,15 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   <option value="__manage__">⚙ Manage types…</option>
                 </select>
                 <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer select-none">
-                  <input type="checkbox" checked={newProject.is_pilot} onChange={e => setNewProject({ ...newProject, is_pilot: e.target.checked })} className="accent-[#193a29] w-4 h-4" />
+                  <input type="checkbox" checked={newProject.is_pilot} onChange={e => setNewProject({ ...newProject, is_pilot: e.target.checked })} className="accent-[var(--accent)] w-4 h-4" />
                   Pilot
                 </label>
                 <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer select-none">
-                  <input type="checkbox" checked={newProject.is_internal} onChange={e => setNewProject({ ...newProject, is_internal: e.target.checked })} className="accent-[#193a29] w-4 h-4" />
+                  <input type="checkbox" checked={newProject.is_internal} onChange={e => setNewProject({ ...newProject, is_internal: e.target.checked })} className="accent-[var(--accent)] w-4 h-4" />
                   Internal
                 </label>
-                <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addProject}>Add</button>
+                </>}
+                <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addProject}>Add</button>
               </div>
             </div>
 
@@ -3274,7 +3484,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onChange={e => setProjectLeadFilter(e.target.value)}
                 title="Filter by lead / supervisor"
                 className={`text-xs px-3 py-2 rounded-lg border bg-gray-900 transition-colors cursor-pointer max-w-[190px] ${projectLeadFilter ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'}`}
-                style={projectLeadFilter ? { borderColor: '#193a29' } : {}}
+                style={projectLeadFilter ? { borderColor: 'var(--accent)' } : {}}
               >
                 <option value="">All leads / supervisors</option>
                 <option value="__none__">No lead or supervisor</option>
@@ -3288,7 +3498,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onChange={e => setProjectCustomerFilter(e.target.value)}
                 title="Filter by customer"
                 className={`text-xs px-3 py-2 rounded-lg border bg-gray-900 transition-colors cursor-pointer max-w-[190px] ${projectCustomerFilter ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'}`}
-                style={projectCustomerFilter ? { borderColor: '#193a29' } : {}}
+                style={projectCustomerFilter ? { borderColor: 'var(--accent)' } : {}}
               >
                 <option value="">All customers</option>
                 <option value="__none__">No codename</option>
@@ -3315,9 +3525,18 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 <thead>
                   <tr className="text-left text-gray-500 border-b border-gray-800">
                     <th className="pb-3 pr-3 font-medium text-xs uppercase tracking-wider w-8">#</th>
-                    <th className="pb-3 pr-3 font-medium text-xs uppercase tracking-wider w-12">Pilot</th>
-                    <th className="pb-3 pr-3 font-medium text-xs uppercase tracking-wider w-14">Internal</th>
-                    {[
+                    {!GC && <th className="pb-3 pr-3 font-medium text-xs uppercase tracking-wider w-12">Pilot</th>}
+                    {!GC && <th className="pb-3 pr-3 font-medium text-xs uppercase tracking-wider w-14">Internal</th>}
+                    {(GC ? [
+                      { key: 'name', label: 'Name' },
+                      { key: 'customer', label: 'Customer' },
+                      { key: 'pod', label: 'Pod' },
+                      { key: 'podlead', label: 'Pod Lead' },
+                      { key: 'lead', label: 'Lead / Supervisor' },
+                      { key: 'status', label: 'Status' },
+                      { key: 'start', label: 'Start' },
+                      { key: 'staff', label: 'Staff' },
+                    ] : [
                       { key: 'name', label: 'Name' },
                       { key: 'customer', label: 'Customer' },
                       { key: 'lead', label: 'Lead / Supervisor' },
@@ -3327,7 +3546,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       { key: 'end', label: 'End' },
                       { key: 'duration', label: 'Duration (Wks)' },
                       { key: 'staff', label: 'Staff' },
-                    ].map(({ key, label }) => (
+                    ]).map(({ key, label }) => (
                       <th key={key} className="pb-3 pr-4 font-medium text-xs uppercase tracking-wider">
                         <button onClick={() => toggleProjectSort(key)} className={`flex items-center gap-1.5 hover:text-gray-300 transition-colors ${projectSort.col === key ? 'text-gray-300' : ''}`}>
                           {label} <span className="text-[10px] border border-gray-700 rounded px-1 py-0.5">{colSortLabel(key)}</span>
@@ -3344,28 +3563,35 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     return (
                       <tr key={p.id} className="border-b border-gray-800/60 hover:bg-gray-900/60 transition-colors">
                         <td className="py-3.5 pr-3 text-gray-600 text-xs tabular-nums align-top">{idx + 1}</td>
-                        <td className="py-3.5 pr-3 align-top">
+                        {!GC && <td className="py-3.5 pr-3 align-top">
                           <input
                             type="checkbox"
                             checked={p.is_pilot}
                             onChange={e => updateProjectPilot(p.id, e.target.checked)}
                             title="Pilot project"
-                            className="accent-[#193a29] w-4 h-4 cursor-pointer"
+                            className="accent-[var(--accent)] w-4 h-4 cursor-pointer"
                           />
-                        </td>
-                        <td className="py-3.5 pr-3 align-top">
+                        </td>}
+                        {!GC && <td className="py-3.5 pr-3 align-top">
                           <input
                             type="checkbox"
                             checked={p.is_internal}
                             onChange={e => updateProjectInternal(p.id, e.target.checked)}
                             title="Internal project (no external customer)"
-                            className="accent-[#193a29] w-4 h-4 cursor-pointer"
+                            className="accent-[var(--accent)] w-4 h-4 cursor-pointer"
                           />
-                        </td>
+                        </td>}
                         {isEditing ? (
                           <>
                             <td className="py-2 pr-2"><input className={inputSmClass} value={editProject.name} onChange={e => setEditProject({ ...editProject, name: e.target.value })} /></td>
                             <td className="py-2 pr-2"><input className={inputSmClass} value={editProject.customer_codename} onChange={e => setEditProject({ ...editProject, customer_codename: e.target.value })} /></td>
+                            {GC && <td className="py-2 pr-3">
+                              <select value={p.pod_id ?? ''} onChange={e => updateProjectPod(p.id, e.target.value || null)} title="Pod" className={selectSmClass + ' !w-auto max-w-[160px]'}>
+                                <option value="">—</option>
+                                {gcPods.map(pd => <option key={pd.id} value={pd.id}>{pd.name}</option>)}
+                              </select>
+                            </td>}
+                            {GC && <td className="py-2 pr-3 text-gray-300 whitespace-nowrap" title="Pod leads come from the org chart in the Pods tab">{gcPodLead(p.pod_id)?.name ?? <span className="text-gray-600">—</span>}</td>}
 <td className="py-2 pr-2">{(() => {
                               const li = projectLeadInfo(p)
                               return li.people.length === 0 ? <span className="text-gray-600">—</span> : (
@@ -3375,7 +3601,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                 </span>
                               )
                             })()}</td>
-                            <td className="py-2 pr-2">{projectTypeSelect(p)}</td>
+                            {!GC && <td className="py-2 pr-2">{projectTypeSelect(p)}</td>}
                             <td className="py-2 pr-2">
                               <select className={selectSmClass} value={editProject.status} onChange={e => setEditProject({ ...editProject, status: e.target.value })}>
                                 <option value="active">Active</option>
@@ -3385,8 +3611,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                               </select>
                             </td>
                             <td className="py-2 text-gray-500">{p.start_date ?? '—'}</td>
-                            <td className="py-2 text-gray-500 text-xs">auto</td>
-                            <td className="py-2 pr-2"><input className={inputSmClass} type="number" placeholder="Weeks" value={editProject.duration_weeks} onChange={e => setEditProject({ ...editProject, duration_weeks: e.target.value })} /></td>
+                            {!GC && <td className="py-2 text-gray-500 text-xs">auto</td>}
+                            {!GC && <td className="py-2 pr-2"><input className={inputSmClass} type="number" placeholder="Weeks" value={editProject.duration_weeks} onChange={e => setEditProject({ ...editProject, duration_weeks: e.target.value })} /></td>}
                             <td className="py-2 text-gray-500">{count} assigned</td>
                             <td className="py-2 text-right">
                               <div className="flex justify-end gap-3">
@@ -3399,6 +3625,13 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                           <>
                             <td className="py-3.5 font-medium text-gray-100">{p.name}</td>
                             <td className="py-3.5 text-gray-500">{p.customer_codename ?? '—'}</td>
+                            {GC && <td className="py-3.5 pr-3">
+                              <select value={p.pod_id ?? ''} onChange={e => updateProjectPod(p.id, e.target.value || null)} title="Pod" className={selectSmClass + ' !w-auto max-w-[160px]'}>
+                                <option value="">—</option>
+                                {gcPods.map(pd => <option key={pd.id} value={pd.id}>{pd.name}</option>)}
+                              </select>
+                            </td>}
+                            {GC && <td className="py-3.5 pr-3 text-gray-300 whitespace-nowrap" title="Pod leads come from the org chart in the Pods tab">{gcPodLead(p.pod_id)?.name ?? <span className="text-gray-600">—</span>}</td>}
 <td className="py-3.5 pr-3">{(() => {
                               const li = projectLeadInfo(p)
                               return li.people.length === 0 ? <span className="text-gray-600">—</span> : (
@@ -3408,7 +3641,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                 </span>
                               )
                             })()}</td>
-                            <td className="py-3.5 pr-3">{projectTypeSelect(p)}</td>
+                            {!GC && <td className="py-3.5 pr-3">{projectTypeSelect(p)}</td>}
                             <td className="py-3.5">
                               <select
                                 value={p.status}
@@ -3427,12 +3660,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                               </select>
                             </td>
                             <td className="py-3.5 text-gray-500">{p.start_date ?? '—'}</td>
-                            <td className="py-3.5 text-gray-500">{p.end_date ?? '—'}</td>
-                            <td className="py-3.5 text-gray-500">
+                            {!GC && <td className="py-3.5 text-gray-500">{p.end_date ?? '—'}</td>}
+                            {!GC && <td className="py-3.5 text-gray-500">
                               {p.start_date && p.end_date
                                 ? `${Math.round((new Date(p.end_date).getTime() - new Date(p.start_date).getTime()) / (7 * 24 * 60 * 60 * 1000))} wks`
                                 : '—'}
-                            </td>
+                            </td>}
                             <td className="py-3.5 text-gray-500">{count} assigned</td>
                             <td className="py-3.5 text-right">
                               <div className="flex justify-end gap-3">
@@ -3467,12 +3700,21 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     className={`text-xs px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${
                       positionFilter ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'
                     }`}
-                    style={positionFilter ? { borderColor: '#193a29' } : {}}
+                    style={positionFilter ? { borderColor: 'var(--accent)' } : {}}
                   >
                     <option value="">All positions</option>
                     <option value="__none__">No position</option>
-                    {VALID_POSITIONS.map(pos => <option key={pos} value={pos}>{pos}</option>)}
+                    {staffPositions.map(pos => <option key={pos} value={pos}>{pos}</option>)}
                   </select>
+                  {GC && (
+                    <select value={gcStaffPodFilter} onChange={e => setGcStaffPodFilter(e.target.value)} title="Filter by pod"
+                      className={`text-xs px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${gcStaffPodFilter ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'}`}
+                      style={gcStaffPodFilter ? { borderColor: 'var(--accent)' } : {}}>
+                      <option value="">All pods</option>
+                      {gcPods.map(pd => <option key={pd.id} value={pd.id}>{pd.name}</option>)}
+                      <option value="__none__">No pod</option>
+                    </select>
+                  )}
                   {toggleSwitch(hideAssigned, () => setHideAssigned(!hideAssigned), 'Unassigned only')}
                   <label className="cursor-pointer text-xs text-gray-400 hover:text-gray-200 transition-colors border border-gray-700 rounded-lg px-3 py-1.5">
                     Import CSV
@@ -3500,10 +3742,10 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   onChange={e => setNewStaff({ ...newStaff, position: e.target.value })}
                 >
                   <option value="">Position</option>
-                  {VALID_POSITIONS.map(p => <option key={p}>{p}</option>)}
+                  {staffPositions.map(p => <option key={p}>{p}</option>)}
                 </select>
                 <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer select-none">
-                  <input type="checkbox" checked={newStaff.ooo} onChange={e => setNewStaff({ ...newStaff, ooo: e.target.checked, ooo_return_date: e.target.checked ? newStaff.ooo_return_date : '' })} className="accent-[#193a29] w-4 h-4" />
+                  <input type="checkbox" checked={newStaff.ooo} onChange={e => setNewStaff({ ...newStaff, ooo: e.target.checked, ooo_return_date: e.target.checked ? newStaff.ooo_return_date : '' })} className="accent-[var(--accent)] w-4 h-4" />
                   OOO
                 </label>
                 {newStaff.ooo && (
@@ -3515,7 +3757,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     onChange={e => setNewStaff({ ...newStaff, ooo_return_date: e.target.value })}
                   />
                 )}
-                <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addStaff}>Add</button>
+                <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addStaff}>Add</button>
               </div>
               {csvErrors.length > 0 && (
                 <div className="mt-4 bg-red-500/10 border border-red-500/20 rounded-lg p-3">
@@ -3538,13 +3780,14 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       </button>
                     </th>
                     <th className="pb-3 pr-6 font-medium text-xs uppercase tracking-wider w-36">Position</th>
+                    {GC && <th className="pb-3 pr-6 font-medium text-xs uppercase tracking-wider w-32">Pod</th>}
                     <th className="pb-3 pr-6 font-medium text-xs uppercase tracking-wider w-28">OOO</th>
                     <th className="pb-3 pr-6 font-medium text-xs uppercase tracking-wider">Assigned To</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {sortedList(staff.filter(s => (!hideAssigned || !assignments.some(a => a.staff_id === s.id)) && (!positionFilter || (positionFilter === '__none__' ? !s.position : s.position === positionFilter))), staffSort).map(s => {
+                  {sortedList(staff.filter(s => (!hideAssigned || !assignments.some(a => a.staff_id === s.id)) && (!positionFilter || (positionFilter === '__none__' ? !s.position : s.position === positionFilter)) && (!GC || !gcStaffPodFilter || (gcStaffPodFilter === '__none__' ? !gcPodOfStaff(s.id) : gcPodOfStaff(s.id)?.id === gcStaffPodFilter))), staffSort).map(s => {
                     const isEditing = editingStaffId === s.id
                     const staffAssignments = assignments.filter(a => a.staff_id === s.id)
                     return (
@@ -3555,12 +3798,13 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                             <td className="py-2 pr-2">
                               <select className={selectSmClass} value={editStaff.position} onChange={e => setEditStaff({ ...editStaff, position: e.target.value })}>
                                 <option value="">Position</option>
-                                {VALID_POSITIONS.map(pos => <option key={pos}>{pos}</option>)}
+                                {staffPositions.map(pos => <option key={pos}>{pos}</option>)}
                               </select>
                             </td>
+                            {GC && <td className="py-2 pr-2 text-gray-400 text-xs align-top pt-3">{gcPodOfStaff(s.id)?.name ?? '—'}</td>}
                             <td className="py-2 pr-2 align-top">
                               <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer mb-1">
-                                <input type="checkbox" checked={editStaff.ooo} onChange={e => setEditStaff({ ...editStaff, ooo: e.target.checked, ooo_return_date: e.target.checked ? editStaff.ooo_return_date : '' })} className="accent-[#193a29] w-4 h-4" />
+                                <input type="checkbox" checked={editStaff.ooo} onChange={e => setEditStaff({ ...editStaff, ooo: e.target.checked, ooo_return_date: e.target.checked ? editStaff.ooo_return_date : '' })} className="accent-[var(--accent)] w-4 h-4" />
                                 OOO
                               </label>
                               {editStaff.ooo && (
@@ -3621,7 +3865,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                   className="text-xs px-2 py-1 rounded bg-gray-700 text-gray-300 hover:text-white transition-colors whitespace-nowrap"
                                   onClick={async () => {
                                     if (!inlineAssignment.project_id) return
-                                    const { data } = await supabase.from('assignments').insert([{ project_id: inlineAssignment.project_id, staff_id: s.id, assignment_role: inlineAssignment.assignment_role || null }]).select().single()
+                                    const { data } = await supabase.from(T.assignments).insert([{ project_id: inlineAssignment.project_id, staff_id: s.id, assignment_role: inlineAssignment.assignment_role || null }]).select().single()
                                     if (data) { setAssignments(prev => [...prev, data]); setInlineAssignment({ project_id: '', assignment_role: '' }) }
                                   }}
                                 >+ Add</button>
@@ -3644,6 +3888,13 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                               {s.flexed && s.flex_notes && <span className="block text-xs font-normal text-violet-400 mt-0.5">📝 {s.flex_notes}</span>}
                             </td>
                             <td className="py-3.5 pr-6 text-gray-500">{s.position ?? '—'}</td>
+                            {GC && <td className="py-3.5 pr-6">{(() => {
+                              const pod = gcPodOfStaff(s.id)
+                              if (pod) return <span className="text-xs px-2 py-0.5 rounded-full bg-gray-800 text-gray-300 whitespace-nowrap">{pod.name}</span>
+                              return (s as GcPerson).in_chart
+                                ? <span className="text-xs text-gray-600">—</span>
+                                : <span className="text-[11px] text-amber-400/80 whitespace-nowrap" title="Place them in Pods → Org Chart to give them a pod">Not on org chart</span>
+                            })()}</td>}
                             <td className="py-3.5 pr-6">
                               {s.ooo ? (
                                 <div className="flex flex-col gap-0.5">
@@ -3725,7 +3976,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${
                     showAddProjectInline ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'
                   }`}
-                  style={showAddProjectInline ? { borderColor: '#193a29' } : {}}
+                  style={showAddProjectInline ? { borderColor: 'var(--accent)' } : {}}
                 >
                   + New Project
                 </button>
@@ -3748,7 +3999,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 >
                   Download as PDF
                 </button>
-                <button
+                {!GC && <button
                   onClick={openStaffingUpdate}
                   disabled={staffUpdateStatus === 'sending'}
                   className={`text-xs px-3 py-1.5 rounded-lg border transition-colors whitespace-nowrap ${
@@ -3763,8 +4014,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                    staffUpdateStatus === 'error' ? '⚠ Failed — retry' :
                    staffUpdateStatus === 'empty' ? 'No staffing on active projects' :
                    '🧵 Send staffing update to #code_pod'}
-                </button>
-                {staffUpdateStatus === 'sent' && staffUpdatePermalink && (
+                </button>}
+                {!GC && staffUpdateStatus === 'sent' && staffUpdatePermalink && (
                   <a href={staffUpdatePermalink} target="_blank" rel="noopener noreferrer" className="text-xs text-sky-400 hover:text-sky-300 whitespace-nowrap">View thread ↗</a>
                 )}
                 {toggleSwitch(hideAssignedInDropdown, () => setHideAssignedInDropdown(!hideAssignedInDropdown), 'Unassigned only')}
@@ -3775,7 +4026,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   className={`text-xs px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${
                     supervisorFilter ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'
                   }`}
-                  style={supervisorFilter ? { borderColor: '#193a29' } : {}}
+                  style={supervisorFilter ? { borderColor: 'var(--accent)' } : {}}
                 >
                   <option value="">All supervisors</option>
                   <option value="__none__">No supervisor</option>
@@ -3784,8 +4035,13 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     .sort((a, b) => a.name.localeCompare(b.name))
                     .map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>
-                {toggleSwitch(groupBySupervisor, () => setGroupBySupervisor(v => !v), 'Group by lead')}
-                <button
+                {toggleSwitch(groupBySupervisor, () => { setGroupBySupervisor(v => !v); setGcGroupByPod(false) }, 'Group by lead')}
+                {GC && toggleSwitch(gcGroupByPod, () => { setGcGroupByPod(v => !v); setGroupBySupervisor(false) }, 'Group by pod')}
+                {GC ? (
+                  <button disabled className="text-xs px-3 py-1.5 rounded-lg border border-dashed border-gray-700 text-gray-500 cursor-not-allowed whitespace-nowrap" title="Reminder: point this at the new GenAI Core Slack channel before turning it on">
+                    ✅ Confirm assignments with leads · <span className="text-amber-400/80">update channel first</span>
+                  </button>
+                ) : <button
                   onClick={handleConfirmLeads}
                   disabled={leadStatus === 'sending'}
                   className={`text-xs px-3 py-1.5 rounded-lg border transition-colors whitespace-nowrap ${
@@ -3799,7 +4055,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                    leadStatus === 'error' ? '⚠ Failed — retry' :
                    leadStatus === 'empty' ? 'No leads on active projects' :
                    '✅ Confirm assignments with leads'}
-                </button>
+                </button>}
                 {leadStatus === 'sent' && leadPermalink && (
                   <a href={leadPermalink} target="_blank" rel="noopener noreferrer" className="text-xs text-sky-400 hover:text-sky-300 whitespace-nowrap">View ↗</a>
                 )}
@@ -3855,7 +4111,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   <option>STO</option>
                   <option>Ops Support</option>
                 </select>
-                <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addAssignment}>Assign</button>
+                <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addAssignment}>Assign</button>
               </div>
 
               {showAddProjectInline && (
@@ -3890,7 +4146,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       onChange={e => setNewProject({ ...newProject, duration_weeks: e.target.value })}
                       style={{ width: 220 }}
                     />
-                    <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addProject}>Add</button>
+                    <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addProject}>Add</button>
                   </div>
                 </div>
               )}
@@ -3906,7 +4162,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     {STATUS_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                   </select>
                   <input className={inputClass} type="number" placeholder="Expected Duration (Weeks)" value={newProject.duration_weeks} onChange={e => setNewProject({ ...newProject, duration_weeks: e.target.value })} style={{ width: 200 }} />
-                  <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={() => { addProject(); setShowProjectAddBetween(false) }}>Add</button>
+                  <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={() => { addProject(); setShowProjectAddBetween(false) }}>Add</button>
                   <button className={btnCancel} onClick={() => setShowProjectAddBetween(false)}>Cancel</button>
                 </div>
               ) : (
@@ -3937,7 +4193,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
 
             {/* Left: project list */}
             <div className="flex-1 min-w-0">
-            {groupBySupervisor ? (() => {
+            {groupBySupervisor && !(GC && gcGroupByPod) ? (() => {
               const visibleProjects = [...projects].filter(p => visibleStatuses[p.status] && p.name.toLowerCase().includes(assignmentSearch.trim().toLowerCase()))
               const groupsMap = new Map<string, { key: string; name: string; items: { project: Project; members: Assignment[]; viaRole: string | null }[] }>()
               const ensure = (key: string, name: string) => {
@@ -4020,7 +4276,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                             return (
                             <div
                               key={it.project.id}
-                              className={`border rounded-lg p-3 transition-all ${isOver ? 'border-[#193a29] bg-[#193a29]/10' : 'border-gray-800 bg-gray-900/40'}`}
+                              className={`border rounded-lg p-3 transition-all ${isOver ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'border-gray-800 bg-gray-900/40'}`}
                               onDragOver={e => { e.preventDefault(); setDragOverProjectId(it.project.id) }}
                               onDragLeave={() => setDragOverProjectId(null)}
                               onDrop={e => {
@@ -4081,7 +4337,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                     className="text-xs px-2 py-1 rounded bg-gray-700 text-gray-300 hover:text-white transition-colors whitespace-nowrap"
                                     onClick={async () => {
                                       if (!quickAdd.staff_id) return
-                                      const { data } = await supabase.from('assignments').insert([{ project_id: it.project.id, staff_id: quickAdd.staff_id, assignment_role: quickAdd.assignment_role || null }]).select().single()
+                                      const { data } = await supabase.from(T.assignments).insert([{ project_id: it.project.id, staff_id: quickAdd.staff_id, assignment_role: quickAdd.assignment_role || null }]).select().single()
                                       if (data) setAssignments(prev => [...prev, data])
                                       setQuickAdd({ staff_id: '', assignment_role: '' })
                                       setAddingToProjectId(null)
@@ -4149,9 +4405,22 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   const hasSupervisor = assignments.some(a => a.project_id === p.id && a.assignment_role === 'Supervisor')
                   if (supervisorFilter === '__none__') return !hasSupervisor
                   return assignments.some(a => a.project_id === p.id && a.staff_id === supervisorFilter && a.assignment_role === 'Supervisor')
-                }).sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.name.localeCompare(b.name)).map(p => {
+                }).sort((a, b) => (GC && gcGroupByPod ? gcPodRank(a.pod_id) - gcPodRank(b.pod_id) : 0) || statusRank(a.status) - statusRank(b.status) || a.name.localeCompare(b.name)).map((p, pIdx, pArr) => {
                   const projectAssignments = assignments.filter(a => a.project_id === p.id)
                   const isOver = dragOverProjectId === p.id
+                  // Group by pod (GenAI Core): a header before the first project of each pod
+                  const podHeader = GC && gcGroupByPod && (pIdx === 0 || gcPodRank(pArr[pIdx - 1].pod_id) !== gcPodRank(p.pod_id)) ? (() => {
+                    const inPod = pArr.filter(x => gcPodRank(x.pod_id) === gcPodRank(p.pod_id))
+                    const lead = gcPodLead(p.pod_id)
+                    const people = new Set(assignments.filter(a => inPod.some(x => x.id === a.project_id)).map(a => a.staff_id)).size
+                    return (
+                      <div className={`flex items-baseline gap-3 ${pIdx === 0 ? '' : 'pt-4'}`}>
+                        <h3 className="text-sm font-semibold text-gray-100">{gcPodName(p.pod_id) || 'No pod'}</h3>
+                        {lead && <span className="text-xs text-gray-500">Led by {lead.name}</span>}
+                        <span className="text-xs text-gray-600">{inPod.length} project{inPod.length === 1 ? '' : 's'} · {people} {people === 1 ? 'person' : 'people'}</span>
+                      </div>
+                    )
+                  })() : null
                   const roles = projectAssignments.map(a => a.assignment_role)
                   const stoCount = roles.filter(r => r === 'STO').length
                   const opsCount = roles.filter(r => r === 'Ops Support').length
@@ -4160,11 +4429,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     stoCount >= 2 || opsCount > 2 ? 'overstaffed' :
                     'good'
                   return (
+                    <Fragment key={p.id}>
+                    {podHeader}
                     <div
-                      key={p.id}
                       className={`border rounded-xl p-5 transition-all ${
                         isOver
-                          ? 'border-[#193a29] bg-[#193a29]/10 scale-[1.01]'
+                          ? 'border-[var(--accent)] bg-[var(--accent)]/10 scale-[1.01]'
                           : p.flagged
                             ? 'border-red-500/40 bg-red-500/5'
                             : 'border-gray-800 bg-gray-900/40'
@@ -4302,10 +4572,10 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                           </select>
                           <button
                             className={btnPrimary}
-                            style={{ backgroundColor: '#193a29' }}
+                            style={{ backgroundColor: 'var(--accent)' }}
                             onClick={async () => {
                               if (!quickAdd.staff_id) return
-                              const { data } = await supabase.from('assignments').insert([{
+                              const { data } = await supabase.from(T.assignments).insert([{
                                 project_id: p.id,
                                 staff_id: quickAdd.staff_id,
                                 assignment_role: quickAdd.assignment_role || null,
@@ -4380,6 +4650,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         </div>
                       )}
                     </div>
+                    </Fragment>
                   )
                 })}
               </div>
@@ -4481,6 +4752,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             const pa = assignments.filter(a => a.project_id === p.id)
             return {
               name: p.name,
+              pod: p.pod_id ?? null,
               count: pa.length,
               roles: {
                 Supervisor: pa.filter(a => a.assignment_role === 'Supervisor').length,
@@ -4490,6 +4762,42 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             }
           }).sort((a, b) => b.count - a.count)
           const maxHeadcount = Math.max(...headcounts.map(h => h.count), 1)
+
+          // GenAI Core "Aggregate by pod": projects by their pod, people by their org-chart pod
+          const byPod = GC && gcDashByPod
+          const projPod = (p: Project) => p.pod_id ?? null
+          const staffPod = (sid: string) => gcPodOfStaff(sid)?.id ?? null
+          const podKeys = [...gcPods.map(pd => pd.id as string | null), null]
+          const podLabel = (id: string | null) => (id ? gcPodName(id) : 'No pod')
+          const podRows = !byPod ? [] : podKeys.map(id => {
+            const act = projects.filter(p => p.status === 'active' && projPod(p) === id)
+            const actIds = new Set(act.map(p => p.id))
+            const pa = assignments.filter(a => actIds.has(a.project_id))
+            const staffed = act.filter(p => pa.some(a => a.project_id === p.id)).length
+            const inPod = staff.filter(s => staffPod(s.id) === id)
+            return {
+              id, name: podLabel(id), lead: id ? gcPodLead(id)?.name ?? null : null,
+              active: act.length,
+              assigned: new Set(pa.map(a => a.staff_id)).size,
+              avgSto: staffed ? (pa.filter(a => a.assignment_role === 'STO').length / staffed).toFixed(1) : '—',
+              staff: inPod.length,
+              available: inPod.filter(s => availableStaff.some(x => x.id === s.id)).length,
+              ooo: inPod.filter(s => s.ooo).length,
+              understaffed: understaffed.filter(u => projPod(u.project) === id).length,
+              all: projects.filter(p => projPod(p) === id),
+            }
+          }).filter(r => r.id || r.all.length || r.staff)
+          // Render a list grouped under pod headings when aggregating, else as-is
+          const podGrouped = <X,>(items: X[], podOf: (x: X) => string | null, render: (list: X[]) => React.ReactNode) => !byPod ? render(items) : (
+            <div className="space-y-5">
+              {podKeys.map(id => ({ id, list: items.filter(x => podOf(x) === id) })).filter(g => g.list.length).map(g => (
+                <div key={g.id ?? 'none'}>
+                  <p className={`text-xs font-semibold mb-2 ${g.id ? 'text-gray-300' : 'text-gray-500 italic'}`}>{podLabel(g.id)} <span className="font-normal text-gray-600">· {g.list.length}</span></p>
+                  {render(g.list)}
+                </div>
+              ))}
+            </div>
+          )
 
           const statCard = (label: string, value: string | number, sub?: string) => (
             <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
@@ -4521,9 +4829,46 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
           return (
             <div className="space-y-6">
               <div className="flex justify-end gap-4">
+                {GC ? toggleSwitch(gcDashByPod, () => setGcDashByPod(v => !v), 'Aggregate by pod') : <>
                 {toggleSwitch(excludePilots, () => setExcludePilots(v => !v), 'Exclude pilots')}
                 {toggleSwitch(excludeInternal, () => setExcludeInternal(v => !v), 'Exclude internal')}
+                </>}
               </div>
+              {byPod && (
+                <div className="bg-gray-900 border border-gray-800 rounded-xl p-5 overflow-x-auto">
+                  <p className="text-xs text-gray-500 uppercase tracking-wider mb-4">By pod</p>
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-[11px] text-gray-500 uppercase tracking-wider border-b border-gray-800">
+                        <th className="pb-2 pr-4 font-medium">Pod</th>
+                        <th className="pb-2 pr-4 font-medium">Lead</th>
+                        <th className="pb-2 pr-4 font-medium text-right">Active projects</th>
+                        <th className="pb-2 pr-4 font-medium text-right">People assigned</th>
+                        <th className="pb-2 pr-4 font-medium text-right">Avg STOs / project</th>
+                        <th className="pb-2 pr-4 font-medium text-right">Staff in pod</th>
+                        <th className="pb-2 pr-4 font-medium text-right">Available</th>
+                        <th className="pb-2 pr-4 font-medium text-right">OOO</th>
+                        <th className="pb-2 font-medium text-right">Understaffed</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {podRows.map(r => (
+                        <tr key={r.name} className="border-b border-gray-800/60 last:border-0">
+                          <td className={`py-2 pr-4 ${r.id ? 'text-gray-100 font-medium' : 'text-gray-500 italic'}`}>{r.name}</td>
+                          <td className="py-2 pr-4 text-gray-400">{r.lead ?? '—'}</td>
+                          <td className="py-2 pr-4 text-right tabular-nums text-gray-200">{r.active}</td>
+                          <td className="py-2 pr-4 text-right tabular-nums text-gray-200">{r.assigned}</td>
+                          <td className="py-2 pr-4 text-right tabular-nums text-gray-400">{r.avgSto}</td>
+                          <td className="py-2 pr-4 text-right tabular-nums text-gray-200">{r.staff}</td>
+                          <td className={`py-2 pr-4 text-right tabular-nums ${r.available ? 'text-amber-400' : 'text-gray-500'}`}>{r.available}</td>
+                          <td className="py-2 pr-4 text-right tabular-nums text-gray-400">{r.ooo}</td>
+                          <td className={`py-2 text-right tabular-nums ${r.understaffed ? 'text-red-400' : 'text-gray-500'}`}>{r.understaffed}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
               {/* Stat cards — averages */}
               <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
                 {statCard('Avg STOs / Project', avgSTOs, 'active, staffed projects')}
@@ -4541,7 +4886,28 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
 
               {/* Charts row */}
               <div className="grid grid-cols-2 gap-4">
-                {barChart('Projects by Status', statusCounts, maxStatus, 'bg-[#193a29]')}
+                {byPod ? (
+                  <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
+                    <p className="text-xs text-gray-500 uppercase tracking-wider mb-4">Projects by Pod & Status</p>
+                    <div className="space-y-3">
+                      {(() => {
+                        const max = Math.max(...podRows.map(r => r.all.length), 1)
+                        const STATUS_BAR: Record<string, string> = { active: 'bg-emerald-500', 'starting-soon': 'bg-sky-500', paused: 'bg-rose-500', completed: 'bg-gray-500' }
+                        return podRows.filter(r => r.all.length).map(r => (
+                          <div key={r.name}>
+                            <div className="flex justify-between text-xs mb-1">
+                              <span className={r.id ? 'text-gray-300' : 'text-gray-500 italic'}>{r.name}</span>
+                              <span className="text-gray-500">{STATUS_OPTIONS.map(o => ({ o, n: r.all.filter(p => p.status === o.value).length })).filter(x => x.n).map(x => `${x.n} ${x.o.label.toLowerCase()}`).join(' · ')}</span>
+                            </div>
+                            <div className="flex w-full bg-gray-800 rounded-full h-2 overflow-hidden" style={{ width: `${(r.all.length / max) * 100}%` }}>
+                              {STATUS_OPTIONS.map(o => { const n = r.all.filter(p => p.status === o.value).length; return n ? <div key={o.value} className={STATUS_BAR[o.value] ?? 'bg-gray-600'} style={{ width: `${(n / r.all.length) * 100}%` }} /> : null })}
+                            </div>
+                          </div>
+                        ))
+                      })()}
+                    </div>
+                  </div>
+                ) : barChart('Projects by Status', statusCounts, maxStatus, 'bg-[var(--accent)]')}
                 <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
                   <div className="flex items-center justify-between mb-4">
                     <p className="text-xs text-gray-500 uppercase tracking-wider">Projects by Customer</p>
@@ -4564,7 +4930,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               </div>
 
               {/* Active projects by type */}
-              <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
+              {!GC && <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
                 <div className="flex items-center justify-between mb-4">
                   <p className="text-xs text-gray-500 uppercase tracking-wider">Active Projects by Type</p>
                   <span className="text-xs text-gray-500">{activeForType.length} active · {typeRows.filter(([k]) => k !== 'No type').length} type{typeRows.filter(([k]) => k !== 'No type').length === 1 ? '' : 's'}</span>
@@ -4590,7 +4956,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     ))}
                   </div>
                 )}
-              </div>
+              </div>}
 
               {/* Staffing status distribution (active projects) */}
               <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
@@ -4620,6 +4986,23 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         </div>
                       ))}
                     </div>
+                    {byPod && (
+                      <table className="w-full text-xs mt-5">
+                        <thead><tr className="text-left text-gray-500 border-b border-gray-800"><th className="pb-2 font-medium">Pod</th><th className="pb-2 font-medium text-right text-amber-400/80">Under</th><th className="pb-2 font-medium text-right text-emerald-400/80">Well</th><th className="pb-2 font-medium text-right text-blue-400/80">Over</th></tr></thead>
+                        <tbody>
+                          {podRows.map(r => {
+                            const c = { understaffed: 0, good: 0, overstaffed: 0 }
+                            r.all.filter(p => p.status === 'active').forEach(p => {
+                              const roles = assignments.filter(a => a.project_id === p.id).map(a => a.assignment_role)
+                              const sto = roles.filter(x => x === 'STO').length, ops = roles.filter(x => x === 'Ops Support').length
+                              c[sto === 0 || (sto >= 1 && ops === 0) ? 'understaffed' : sto >= 2 || ops > 2 ? 'overstaffed' : 'good']++
+                            })
+                            if (!c.understaffed && !c.good && !c.overstaffed) return null
+                            return <tr key={r.name} className="border-b border-gray-800/60 last:border-0"><td className={`py-1.5 ${r.id ? 'text-gray-300' : 'text-gray-500 italic'}`}>{r.name}</td><td className="py-1.5 text-right tabular-nums">{c.understaffed}</td><td className="py-1.5 text-right tabular-nums">{c.good}</td><td className="py-1.5 text-right tabular-nums">{c.overstaffed}</td></tr>
+                          })}
+                        </tbody>
+                      </table>
+                    )}
                   </>
                 )}
               </div>
@@ -4633,8 +5016,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 {headcounts.length === 0 ? (
                   <p className="text-gray-600 text-sm">No assignments yet.</p>
                 ) : (
-                  <div className="space-y-3">
-                    {headcounts.map(({ name, count, roles }) => {
+                  podGrouped(headcounts, h => h.pod, list => <div className="space-y-3">
+                    {list.map(({ name, count, roles }) => {
                       const displayCount = showSupervisorsInChart ? count : count - roles.Supervisor
                       const displayMax = showSupervisorsInChart ? maxHeadcount : Math.max(...headcounts.map(h => h.count - h.roles.Supervisor), 1)
                       return (
@@ -4654,7 +5037,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       </div>
                     )})}
 
-                  </div>
+                  </div>)
                 )}
               </div>
 
@@ -4669,8 +5052,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 {availableStaff.length === 0 ? (
                   <p className="text-gray-600 text-sm">Everyone is currently assigned to a project.</p>
                 ) : (
-                  <div className="space-y-2">
-                    {[...availableStaff].sort((a, b) => a.name.localeCompare(b.name)).map(s => (
+                  podGrouped([...availableStaff].sort((a, b) => a.name.localeCompare(b.name)), x => staffPod(x.id), list => <div className="space-y-2">
+                    {list.map(s => (
                       <div key={s.id} className="flex items-center justify-between bg-gray-800/60 rounded-lg px-4 py-2.5 text-sm">
                         <div className="flex items-center gap-3">
                           <span className="font-medium text-gray-200">{s.name}</span>
@@ -4684,7 +5067,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         )}
                       </div>
                     ))}
-                  </div>
+                  </div>)
                 )}
               </div>
 
@@ -4699,8 +5082,8 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 {understaffed.length === 0 ? (
                   <p className="text-gray-600 text-sm">All active projects are fully staffed.</p>
                 ) : (
-                  <div className="space-y-3">
-                    {understaffed.map(({ project: p, missingRoles, headcount }) => (
+                  podGrouped(understaffed, u => projPod(u.project), list => <div className="space-y-3">
+                    {list.map(({ project: p, missingRoles, headcount }) => (
                       <div key={p.id} className="border border-gray-800 rounded-lg px-4 py-3">
                         <div className="flex items-center justify-between mb-2">
                           <div className="flex items-center gap-2">
@@ -4727,14 +5110,14 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         </div>
                       </div>
                     ))}
-                  </div>
+                  </div>)
                 )}
               </div>
             </div>
           )
         })(
-          projects.filter(p => (!excludePilots || !p.is_pilot) && (!excludeInternal || !p.is_internal)),
-          (() => {
+          projects.filter(p => GC || ((!excludePilots || !p.is_pilot) && (!excludeInternal || !p.is_internal))),
+          GC ? assignments : (() => {
             const excludedIds = new Set(projects.filter(p => (excludePilots && p.is_pilot) || (excludeInternal && p.is_internal)).map(p => p.id))
             return excludedIds.size ? assignments.filter(a => !excludedIds.has(a.project_id)) : assignments
           })(),
@@ -4754,10 +5137,10 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   onKeyDown={e => e.key === 'Enter' && addScenario()}
                 />
                 <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer select-none">
-                  <input type="checkbox" checked={newScenarioCopyCurrent} onChange={e => setNewScenarioCopyCurrent(e.target.checked)} className="accent-[#193a29] w-4 h-4" />
+                  <input type="checkbox" checked={newScenarioCopyCurrent} onChange={e => setNewScenarioCopyCurrent(e.target.checked)} className="accent-[var(--accent)] w-4 h-4" />
                   Start from current assignments
                 </label>
-                <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addScenario}>Create</button>
+                <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addScenario}>Create</button>
               </div>
               {scenarios.length > 0 && (
                 <div className="flex flex-wrap gap-2 mt-4">
@@ -4769,7 +5152,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         key={sc.id}
                         onClick={() => setSelectedScenarioId(sc.id)}
                         className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-sm cursor-pointer transition-colors ${isSelected ? 'text-white' : 'border-gray-700 text-gray-300 hover:text-white'}`}
-                        style={isSelected ? { backgroundColor: '#193a29', borderColor: '#193a29' } : {}}
+                        style={isSelected ? { backgroundColor: 'var(--accent)', borderColor: 'var(--accent)' } : {}}
                       >
                         <span className="font-medium">{sc.name}</span>
                         <span className="text-[10px] bg-black/20 rounded px-1.5 py-0.5">{count}</span>
@@ -4816,7 +5199,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                         <option>STO</option>
                         <option>Ops Support</option>
                       </select>
-                      <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addScenarioAssignment}>Assign</button>
+                      <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addScenarioAssignment}>Assign</button>
                     </div>
                   </div>
 
@@ -4829,7 +5212,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       return (
                         <div
                           key={p.id}
-                          className={`border rounded-xl p-5 transition-all ${isOver ? 'border-[#193a29] bg-[#193a29]/10 scale-[1.01]' : 'border-gray-800 bg-gray-900/40'}`}
+                          className={`border rounded-xl p-5 transition-all ${isOver ? 'border-[var(--accent)] bg-[var(--accent)]/10 scale-[1.01]' : 'border-gray-800 bg-gray-900/40'}`}
                           onDragOver={e => { e.preventDefault(); setDragOverScenarioProjectId(p.id) }}
                           onDragLeave={() => setDragOverScenarioProjectId(null)}
                           onDrop={async e => {
@@ -5043,7 +5426,158 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
         )}
 
         {/* Milestones Tab */}
-        {tab === 'milestones' && (() => {
+        {/* GenAI Core: Production Plan only (no milestones) */}
+        {tab === 'milestones' && GC && (() => {
+          const activeProjects = [...projects].filter(p => p.status === 'active').sort((a, b) => a.name.localeCompare(b.name))
+          const byPod = gcPpByPod
+          const ordered = (msPpSort
+            ? [...activeProjects].sort((a, b) => {
+                const ia = msPpSort.order.indexOf(a.id), ib = msPpSort.order.indexOf(b.id)
+                return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib)
+              })
+            : activeProjects
+          ).filter(p => !msPpOnly || p.weekly_target != null)
+          const groups = byPod ? gcPodGroups(ordered, p => p.pod_id) : [{ id: null as string | null, name: '', items: ordered }]
+          const sum = (list: Project[]) => list.reduce((n, p) => n + (p.weekly_target ?? 0), 0)
+          const withPlan = activeProjects.filter(p => p.weekly_target != null)
+          const podTotals = gcPodGroups(activeProjects, p => p.pod_id).map(g => ({ ...g, total: sum(g.items), planned: g.items.filter(p => p.weekly_target != null).length }))
+          const sortBtn = (
+            <button
+              onClick={() => {
+                const dir = !msPpSort ? 'desc' : msPpSort.dir === 'desc' ? 'asc' : null
+                if (!dir) { setMsPpSort(null); return }
+                const order = [...activeProjects].sort((a, b) => {
+                  const x = a.weekly_target, y = b.weekly_target
+                  if (x == null || y == null) return x == null && y == null ? 0 : x == null ? 1 : -1
+                  return dir === 'desc' ? y - x : x - y
+                }).map(p => p.id)
+                setMsPpSort({ dir, order })
+              }}
+              title={!msPpSort ? 'Sort high → low' : msPpSort.dir === 'desc' ? 'Sort low → high' : 'Clear sort'}
+              className={`inline-flex items-center gap-1 uppercase tracking-wider hover:text-gray-200 ${msPpSort ? 'text-gray-200' : ''}`}
+            >
+              Production plan (this week)
+              <span className="text-[10px]">{!msPpSort ? '↕' : msPpSort.dir === 'desc' ? '▼' : '▲'}</span>
+            </button>
+          )
+          return (
+            <div className="flex gap-6 items-start">
+              <div className="flex-1 min-w-0 space-y-3">
+                <div className="flex flex-wrap justify-end gap-2 items-center">
+                  <button disabled className="text-xs px-3 py-1.5 rounded-lg border border-dashed border-gray-700 text-gray-500 cursor-not-allowed" title="Reminder: point this at the new GenAI Core Slack channel before turning it on">
+                    📣 Give PP update to the whole team · <span className="text-amber-400/80">update channel first</span>
+                  </button>
+                  <button
+                    onClick={() => { if (confirm('Clear the production plan of every active project?')) clearMilestonesAndTargets({ milestones: false, targets: true }) }}
+                    className="text-xs px-3 py-1.5 rounded-lg border border-gray-700 text-gray-400 hover:text-red-400 hover:border-red-500/40 transition-colors"
+                  >🗑 Clear plans…</button>
+                  <div className="pl-1">{toggleSwitch(msSummaryView, () => setMsSummaryView(v => !v), 'Summarized view')}</div>
+                  <div className="pl-1">{toggleSwitch(msPpOnly, () => setMsPpOnly(v => !v), 'With a plan only')}</div>
+                  <div className="pl-1">{toggleSwitch(gcPpByPod, () => setGcPpByPod(v => !v), 'Aggregate by pod')}</div>
+                </div>
+                {activeProjects.length === 0 ? (
+                  <p className="text-gray-600 text-sm">No active projects.</p>
+                ) : msSummaryView ? (
+                  <div className="border border-gray-800 rounded-xl bg-gray-900/40">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="text-left text-gray-500 border-b border-gray-800">
+                          <th className="py-3 pl-5 pr-3 font-medium text-xs uppercase tracking-wider w-10">#</th>
+                          <th className="py-3 pr-3 font-medium text-xs uppercase tracking-wider">Project</th>
+                          {!byPod && <th className="py-3 pr-3 font-medium text-xs uppercase tracking-wider">Pod</th>}
+                          <th className="py-3 pr-5 font-medium text-xs uppercase tracking-wider text-right" aria-sort={msPpSort ? (msPpSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>{sortBtn}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {groups.map(g => (
+                          <Fragment key={g.id ?? 'all'}>
+                            {byPod && (
+                              <tr className="bg-gray-800/30 border-b border-gray-800">
+                                <td className="py-2 pl-5 pr-3" />
+                                <td className="py-2 pr-3 text-xs font-semibold text-gray-200">{g.name}{g.id && gcPodLead(g.id) && <span className="font-normal text-gray-500"> · Led by {gcPodLead(g.id)!.name}</span>}</td>
+                                <td className="py-2 pr-5 text-right text-xs text-gray-300 font-medium">{sum(g.items)} tasks</td>
+                              </tr>
+                            )}
+                            {g.items.map((p, i) => (
+                              <tr key={p.id} className="border-b border-gray-800/60 last:border-0 hover:bg-gray-800/20">
+                                <td className="py-2.5 pl-5 pr-3 text-gray-600 text-xs">{i + 1}</td>
+                                <td className="py-2.5 pr-3 text-gray-100"><div className="flex items-center gap-2">{renderProjectEmojiPicker(p)}<span>{p.name}</span></div></td>
+                                {!byPod && <td className="py-2.5 pr-3 text-xs text-gray-400">{gcPodName(p.pod_id) || '—'}</td>}
+                                <td className="py-2.5 pr-5 text-right">{ppStepper(p)}</td>
+                              </tr>
+                            ))}
+                          </Fragment>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t border-gray-800 text-xs">
+                          <td className="py-3 pl-5 pr-3" />
+                          <td className="py-3 pr-3 text-gray-500" colSpan={byPod ? 1 : 2}>{activeProjects.length} active project{activeProjects.length === 1 ? '' : 's'} · {withPlan.length} with a plan</td>
+                          <td className="py-3 pr-5 text-right text-gray-300 font-medium">Total: {sum(activeProjects)} tasks</td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                ) : ordered.length === 0 ? (
+                  <p className="text-gray-600 text-sm">No active projects have a plan yet.</p>
+                ) : (
+                  <div className="space-y-5">
+                    {groups.map(g => (
+                      <div key={g.id ?? 'all'} className="space-y-3">
+                        {byPod && (
+                          <div className="flex items-baseline gap-3 pt-1">
+                            <h3 className="text-sm font-semibold text-gray-100">{g.name}</h3>
+                            {g.id && gcPodLead(g.id) && <span className="text-xs text-gray-500">Led by {gcPodLead(g.id)!.name}</span>}
+                            <span className="text-xs text-gray-600">{g.items.length} project{g.items.length === 1 ? '' : 's'} · {sum(g.items)} tasks planned</span>
+                          </div>
+                        )}
+                        {g.items.map(p => (
+                          <div key={p.id} className="border border-gray-800 rounded-xl p-5 bg-gray-900/40">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div className="flex items-center gap-2">
+                                {renderProjectEmojiPicker(p)}
+                                <h3 className="font-semibold text-gray-100">{p.name}</h3>
+                                {!byPod && p.pod_id && <span className="text-xs px-2 py-0.5 rounded-full bg-gray-800 text-gray-400">{gcPodName(p.pod_id)}</span>}
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <span className="text-xs text-gray-500">Production plan (this week):</span>
+                                {ppStepper(p)}
+                                {p.weekly_target != null && <span className="text-xs text-gray-600">task{p.weekly_target === 1 ? '' : 's'} planned</span>}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="w-64 shrink-0 sticky top-6 flex flex-col gap-4">
+                <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
+                  <p className="text-xs text-gray-500 uppercase tracking-wider mb-3">This week</p>
+                  <p className="text-3xl font-bold text-gray-100">{sum(activeProjects)}</p>
+                  <p className="text-xs text-gray-600">tasks planned · {withPlan.length} of {activeProjects.length} active projects have a plan</p>
+                </div>
+                {podTotals.length > 0 && (
+                  <div className="bg-gray-900 border border-gray-800 rounded-xl p-5">
+                    <p className="text-xs text-gray-500 uppercase tracking-wider mb-3">By pod</p>
+                    <div className="space-y-2">
+                      {podTotals.map(g => (
+                        <div key={g.id ?? 'none'} className="flex items-baseline justify-between gap-2 text-sm">
+                          <span className={g.id ? 'text-gray-300' : 'text-gray-500 italic'}>{g.name}</span>
+                          <span className="tabular-nums text-gray-100 font-medium">{g.total}<span className="text-xs text-gray-600 font-normal"> · {g.planned}/{g.items.length}</span></span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        })()}
+
+        {tab === 'milestones' && !GC && (() => {
           const today = fmt(new Date())
           const activeProjects = [...projects].filter(p => p.status === 'active').sort((a, b) => a.name.localeCompare(b.name))
           const activeIds = new Set(activeProjects.map(p => p.id))
@@ -5507,7 +6041,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 className="text-xs px-2 py-1 rounded bg-gray-700 text-gray-300 hover:text-white transition-colors whitespace-nowrap"
                 onClick={async () => {
                   if (!quickAdd.staff_id) return
-                  const { data } = await supabase.from('assignments').insert([{ project_id: p.id, staff_id: quickAdd.staff_id, assignment_role: quickAdd.assignment_role || null }]).select().single()
+                  const { data } = await supabase.from(T.assignments).insert([{ project_id: p.id, staff_id: quickAdd.staff_id, assignment_role: quickAdd.assignment_role || null }]).select().single()
                   if (data) setAssignments(prev => [...prev, data])
                   setQuickAdd({ staff_id: '', assignment_role: '' })
                   setAddingToProjectId(null)
@@ -5531,7 +6065,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 id={`cm-proj-${p.id}`}
                 {...dropProps(p.id)}
                 className={`border rounded-xl p-4 transition-all ${
-                  isOver ? 'border-[#193a29] bg-[#193a29]/10 scale-[1.005]' :
+                  isOver ? 'border-[var(--accent)] bg-[var(--accent)]/10 scale-[1.005]' :
                   p.flagged ? 'border-red-500/40 bg-red-500/5' : 'border-gray-800 bg-gray-900/40'
                 } ${cmHighlight === p.id ? 'ring-2 ring-sky-500/70' : ''}`}
               >
@@ -5599,7 +6133,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       </div>
                       {addingToProjectId === p.id && quickAddRow(p, i.pa)}
                       {i.pa.length === 0 ? (
-                        <p className={`text-xs border border-dashed rounded-lg px-3 py-3 text-center ${isOver ? 'border-[#193a29] text-gray-300' : 'border-gray-800 text-gray-600'}`}>
+                        <p className={`text-xs border border-dashed rounded-lg px-3 py-3 text-center ${isOver ? 'border-[var(--accent)] text-gray-300' : 'border-gray-800 text-gray-600'}`}>
                           {isOver ? 'Drop to assign' : 'No staff yet — drag someone here from the pools'}
                         </p>
                       ) : (
@@ -5622,7 +6156,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             const i = infoMap.get(p.id) ?? info(p)
             const done = i.ms.length - i.open.length
             return (
-              <tr key={p.id} {...dropProps(p.id)} className={`border-b border-gray-800/60 last:border-0 transition-colors ${dragOverProjectId === p.id ? 'bg-[#193a29]/20' : 'hover:bg-gray-800/20'}`}>
+              <tr key={p.id} {...dropProps(p.id)} className={`border-b border-gray-800/60 last:border-0 transition-colors ${dragOverProjectId === p.id ? 'bg-[var(--accent)]/20' : 'hover:bg-gray-800/20'}`}>
                 <td className="py-2.5 pl-4 pr-2 text-gray-600 text-xs">{idx + 1}</td>
                 <td className="py-2.5 pr-3">
                   <div className="flex items-center gap-2">
@@ -5799,7 +6333,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 className={`text-xs px-2.5 py-1 rounded-full border transition-colors whitespace-nowrap ${
                   on ? 'text-white border-transparent' : n === 0 && k !== 'all' ? 'border-gray-800 text-gray-600' : 'border-gray-700 text-gray-400 hover:text-gray-200'
                 }`}
-                style={on ? { backgroundColor: '#193a29' } : {}}
+                style={on ? { backgroundColor: 'var(--accent)' } : {}}
               >{label} <span className={on ? 'text-white/70' : 'text-gray-500'}>{n}</span></button>
             )
           }
@@ -5842,7 +6376,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     onChange={e => setSupervisorFilter(e.target.value)}
                     title="Filter projects by supervisor"
                     className={`text-xs px-3 py-1.5 rounded-lg border transition-colors cursor-pointer ${supervisorFilter ? 'text-emerald-400' : 'border-gray-700 text-gray-400 hover:text-gray-200'}`}
-                    style={supervisorFilter ? { borderColor: '#193a29' } : {}}
+                    style={supervisorFilter ? { borderColor: 'var(--accent)' } : {}}
                   >
                     <option value="">All supervisors</option>
                     <option value="__none__">No supervisor</option>
@@ -5852,7 +6386,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   {toggleSwitch(groupBySupervisor, () => setGroupBySupervisor(v => !v), 'Group by lead')}
                   <div className="flex items-center gap-1 bg-gray-800/60 rounded-lg p-0.5">
                     {(['cards', 'table'] as const).map(v => (
-                      <button key={v} onClick={() => setCmView(v)} className={`text-xs px-3 py-1 rounded-md transition-colors ${cmView === v ? 'text-white' : 'text-gray-400 hover:text-gray-200'}`} style={cmView === v ? { backgroundColor: '#193a29' } : {}}>
+                      <button key={v} onClick={() => setCmView(v)} className={`text-xs px-3 py-1 rounded-md transition-colors ${cmView === v ? 'text-white' : 'text-gray-400 hover:text-gray-200'}`} style={cmView === v ? { backgroundColor: 'var(--accent)' } : {}}>
                         {v === 'cards' ? '▦ Cards' : '☰ Table'}
                       </button>
                     ))}
@@ -5869,12 +6403,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   <button
                     onClick={() => setShowAddProjectInline(v => !v)}
                     className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${showAddProjectInline ? 'text-emerald-400' : 'border-gray-700 text-gray-300 hover:text-white hover:border-gray-500'}`}
-                    style={showAddProjectInline ? { borderColor: '#193a29' } : {}}
+                    style={showAddProjectInline ? { borderColor: 'var(--accent)' } : {}}
                   >+ New project</button>
                   <button
                     onClick={() => setCmShowAssign(v => !v)}
                     className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${cmShowAssign ? 'text-emerald-400' : 'border-gray-700 text-gray-300 hover:text-white hover:border-gray-500'}`}
-                    style={cmShowAssign ? { borderColor: '#193a29' } : {}}
+                    style={cmShowAssign ? { borderColor: 'var(--accent)' } : {}}
                   >⚡ Quick assign</button>
                   {menuBtn('slack', '💬 Slack', [
                     { label: leadStatus === 'sending' ? 'Posting…' : leadStatus === 'sent' ? '✓ Sent to #code_leads_plus — send again' : leadStatus === 'error' ? '⚠ Confirm with leads failed — retry' : leadStatus === 'empty' ? 'Confirm with leads (no leads on active projects)' : '✅ Confirm assignments with leads', onClick: handleConfirmLeads },
@@ -5915,7 +6449,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       <option value="">Role</option>
                       {ROLE_ORDER.map(r => <option key={r}>{r}</option>)}
                     </select>
-                    <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addAssignment}>Assign</button>
+                    <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addAssignment}>Assign</button>
                     {toggleSwitch(hideAssignedInDropdown, () => setHideAssignedInDropdown(!hideAssignedInDropdown), 'Unassigned only')}
                   </div>
                 )}
@@ -5928,7 +6462,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       {STATUS_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                     </select>
                     <input className={inputClass} type="number" placeholder="Expected Duration (Weeks)" value={newProject.duration_weeks} onChange={e => setNewProject({ ...newProject, duration_weeks: e.target.value })} style={{ width: 210 }} />
-                    <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={addProject}>Add</button>
+                    <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={addProject}>Add</button>
                   </div>
                 )}
 
@@ -6015,7 +6549,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               list={opts.list ? 'util-people' : undefined}
               onBlur={e => { const v = e.target.value.trim() || null; if (v !== (t[field] ?? null)) updateUtilTeam(t.id, { [field]: v }) }}
               onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
-              className={`w-full min-w-0 bg-transparent px-1.5 py-1 rounded text-sm placeholder-gray-700 hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[#193a29] ${opts.muted ? 'text-gray-500' : 'text-gray-200'}`}
+              className={`w-full min-w-0 bg-transparent px-1.5 py-1 rounded text-sm placeholder-gray-700 hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[var(--accent)] ${opts.muted ? 'text-gray-500' : 'text-gray-200'}`}
             />
           )
           const complexityCell = (t: UtilTeam, field: 'queue_complexity' | 'assignment_complexity', disabled = false) => {
@@ -6082,7 +6616,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     title="Why? Type your own explanation, or leave blank to use the automatic one"
                     onBlur={e => { const v = e.target.value.trim() || null; if (v !== (t.reason ?? null)) updateUtilTeam(t.id, { reason: v }) }}
                     onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
-                    className="block w-full mt-1 bg-transparent px-1 py-0.5 rounded text-xs text-gray-300 placeholder-gray-500 hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[#193a29]"
+                    className="block w-full mt-1 bg-transparent px-1 py-0.5 rounded text-xs text-gray-300 placeholder-gray-500 hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                   />
                 ) : st.reason ? <p className="text-[11px] text-gray-600 mt-1 px-1">{st.reason}</p> : null}
               </div>
@@ -6094,7 +6628,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               key={k}
               onClick={() => setUtilFilter(k)}
               className={`text-xs px-3 py-1 rounded-full border transition-colors whitespace-nowrap ${utilFilter === k ? 'text-white border-transparent' : 'border-gray-700 text-gray-400 hover:text-gray-200'}`}
-              style={utilFilter === k ? { backgroundColor: '#193a29' } : {}}
+              style={utilFilter === k ? { backgroundColor: 'var(--accent)' } : {}}
             >{label} <span className={utilFilter === k ? 'text-white/70' : 'text-gray-500'}>{n}</span></button>
           )
 
@@ -6105,7 +6639,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 <p className="text-gray-100 font-semibold mb-1">No teams yet</p>
                 <p className="text-sm text-gray-500 mb-6">All teams were removed. Add one, or restore the original sheet.</p>
                 <div className="flex items-center justify-center gap-3">
-                  <button onClick={() => openUtilEdit()} className={btnPrimary} style={{ backgroundColor: '#193a29' }}>+ Add a team</button>
+                  <button onClick={() => openUtilEdit()} className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }}>+ Add a team</button>
                   <button onClick={resetUtilToSheet} className="text-sm px-4 py-2 rounded-lg border border-gray-700 text-gray-300 hover:text-white transition-colors">↺ Restore original sheet</button>
                 </div>
               </div>
@@ -6216,7 +6750,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     <button
                       key={key}
                       onClick={() => setUtilLead(on ? '' : key)}
-                      className={`shrink-0 text-left rounded-xl border px-4 py-3 min-w-[170px] transition-colors ${on ? 'border-[#2d6a4a] bg-[#193a29]/30' : 'border-gray-800 bg-gray-900 hover:border-gray-600'}`}
+                      className={`shrink-0 text-left rounded-xl border px-4 py-3 min-w-[170px] transition-colors ${on ? 'border-[#2d6a4a] bg-[var(--accent)]/30' : 'border-gray-800 bg-gray-900 hover:border-gray-600'}`}
                     >
                       <p className="text-sm font-semibold text-gray-100 truncate">{l || 'No lead'}</p>
                       <div className="flex items-end justify-between mt-1">
@@ -6244,7 +6778,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 {chip('not', '○ Not utilized', counts.not)}
                 {utilLead && <button onClick={() => setUtilLead('')} className="text-xs text-sky-400 hover:text-sky-300">Lead: {utilLead === '__none__' ? 'No lead' : utilLead} ✕</button>}
                 <div className="flex items-center gap-2 ml-auto">
-                  <button onClick={() => openUtilEdit()} className="text-xs px-3 py-1.5 rounded-lg text-white transition-colors hover:brightness-125" style={{ backgroundColor: '#193a29' }}>+ Add team</button>
+                  <button onClick={() => openUtilEdit()} className="text-xs px-3 py-1.5 rounded-lg text-white transition-colors hover:brightness-125" style={{ backgroundColor: 'var(--accent)' }}>+ Add team</button>
                   <button onClick={resetUtilToSheet} className="text-xs px-3 py-1.5 rounded-lg border border-gray-700 text-gray-400 hover:text-white hover:border-gray-500 transition-colors" title="Replace everything with the original 32-team sheet">↺ Reset to original sheet</button>
                   <button onClick={exportUtilCSV} className="text-xs px-3 py-1.5 rounded-lg border border-gray-700 text-gray-300 hover:text-white hover:border-gray-500 transition-colors">⬇ Export CSV</button>
                 </div>
@@ -6304,7 +6838,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                     placeholder="Free"
                                     onBlur={e => { const v = e.target.value.trim() || 'Free'; if (v !== (t.assignment_name ?? 'Free')) updateUtilTeam(t.id, { assignment_name: v }) }}
                                     onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }}
-                                    className={`w-full min-w-0 bg-transparent px-1.5 py-1 rounded text-sm hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[#193a29] ${isFree ? 'placeholder-red-400/70 italic' : 'text-gray-100 font-medium'}`}
+                                    className={`w-full min-w-0 bg-transparent px-1.5 py-1 rounded text-sm hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[var(--accent)] ${isFree ? 'placeholder-red-400/70 italic' : 'text-gray-100 font-medium'}`}
                                   />
                                 </td>
                                 <td className="py-2 px-1 pt-2.5">{complexityCell(t, 'assignment_complexity', isFree)}</td>
@@ -6401,7 +6935,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onDragOver={e => { e.preventDefault(); setDragOverOrgId(staffId) }}
                 onDragLeave={() => setDragOverOrgId(null)}
                 onDrop={onDropTarget(staffId)}
-                className={`org-node inline-block text-left rounded-lg border px-3 py-2 cursor-grab active:cursor-grabbing transition-all ${over ? 'border-[#193a29] bg-[#193a29]/30 scale-105' : orgColor(staffId)}`}
+                className={`org-node inline-block text-left rounded-lg border px-3 py-2 cursor-grab active:cursor-grabbing transition-all ${over ? 'border-[var(--accent)] bg-[var(--accent)]/30 scale-105' : orgColor(staffId)}`}
               >
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-medium text-gray-100 whitespace-nowrap">{s?.emoji ? `${s.emoji} ` : ''}{s?.name ?? 'Unknown'}</span>
@@ -6530,7 +7064,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     onDragOver={e => { e.preventDefault(); setDragOverOrgId('root') }}
                     onDragLeave={() => setDragOverOrgId(null)}
                     onDrop={onDropTarget(null)}
-                    className={`rounded-xl border-2 border-dashed min-h-[240px] flex items-center justify-center text-center transition-all ${dragOverOrgId === 'root' ? 'border-[#193a29] bg-[#193a29]/10' : 'border-gray-700'}`}
+                    className={`rounded-xl border-2 border-dashed min-h-[240px] flex items-center justify-center text-center transition-all ${dragOverOrgId === 'root' ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'border-gray-700'}`}
                   >
                     <p className="text-sm text-gray-500 px-6">Drag the top person here to start the org chart.<br /><span className="text-xs text-gray-600">Then drop others onto a card to place them underneath.</span></p>
                   </div>
@@ -6554,6 +7088,35 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
         {/* Org Planning Tab — password-protected, own roster */}
         {tab === 'orgplanning' && (() => {
           if (opState === 'unknown') return <p className="text-sm text-gray-500">Loading…</p>
+
+          // GenAI Core, first visit: copy the Org planning "final version" in (once)
+          if (opState === 'import') return (
+            <div className="max-w-md mx-auto mt-12 bg-gray-900 border border-gray-800 rounded-2xl p-7">
+              <p className="text-gray-100 font-semibold mb-1">Set up GenAI Core&apos;s pods & org</p>
+              <p className="text-xs text-gray-500 mb-5">Copy the final version from Org planning: the people on its chart, the pods, links and headcount targets. This happens <b className="text-gray-300">once</b>; after that the org is edited here, and the Staff tab is built from it.</p>
+              {gcImp.needPw ? (
+                <form onSubmit={e => { e.preventDefault(); gcImportUnlock() }} className="space-y-3">
+                  <p className="text-xs text-gray-400">Enter the Org planning password to read its versions.</p>
+                  <input type="password" autoFocus className={inputClass + ' w-full'} placeholder="Org planning password" value={gcImp.pw} onChange={e => setGcImp(x => ({ ...x, pw: e.target.value, err: '' }))} />
+                  <button type="submit" className={btnPrimary + ' w-full'} style={{ backgroundColor: 'var(--accent)' }}>Unlock</button>
+                </form>
+              ) : !gcImp.versions ? (
+                <p className="text-sm text-gray-500">{gcImp.busy ? 'Loading Org planning…' : ''}</p>
+              ) : gcImp.versions.length === 0 ? (
+                <p className="text-sm text-gray-500">Org planning has no versions yet.</p>
+              ) : (
+                <div className="space-y-3">
+                  <label className="block text-xs text-gray-400">Version to copy
+                    <select className={selectClass + ' w-full mt-1'} value={gcImp.pick} onChange={e => setGcImp(x => ({ ...x, pick: e.target.value }))}>
+                      {gcImp.versions.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                    </select>
+                  </label>
+                  <button onClick={gcImportRun} disabled={gcImp.busy || !gcImp.pick} className={btnPrimary + ' w-full disabled:opacity-50'} style={{ backgroundColor: 'var(--accent)' }}>{gcImp.busy ? 'Copying…' : 'Copy into GenAI Core'}</button>
+                </div>
+              )}
+              {gcImp.err && <p className="text-xs text-red-400 mt-3">{gcImp.err}</p>}
+            </div>
+          )
 
           if (opState === 'locked') return (
             <div className="max-w-sm mx-auto mt-16 bg-gray-900 border border-gray-800 rounded-2xl p-8 text-center">
@@ -6585,7 +7148,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   </button>
                 </div>
                 {opPwError && <p className="text-xs text-red-400">{opPwError}</p>}
-                <button type="submit" className={btnPrimary + ' w-full'} style={{ backgroundColor: '#193a29' }}>Unlock</button>
+                <button type="submit" className={btnPrimary + ' w-full'} style={{ backgroundColor: 'var(--accent)' }}>Unlock</button>
               </form>
             </div>
           )
@@ -6604,7 +7167,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
 
           const opSubTabs = (
             <div className="flex items-center gap-1 mb-5 border-b border-gray-800">
-              {([['planning', 'Pods Planning'], ['definition', 'Pods Definition']] as const).map(([k, label]) => (
+              {((GC ? [['definition', 'Pods Definition'], ['planning', 'Org Chart']] : [['planning', 'Pods Planning'], ['definition', 'Pods Definition']]) as [typeof opSub, string][]).map(([k, label]) => (
                 <button
                   key={k}
                   onClick={() => setOpSub(k)}
@@ -6619,7 +7182,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     <p className="text-gray-100 font-semibold mb-1">Export viewer</p>
                     <p className="text-xs text-gray-500 mb-4">Which version of the HTML viewer do you want to download?</p>
                     <div className="flex flex-col gap-2">
-                      <button autoFocus onClick={() => { setOpViewerAsk(false); exportOrgPlanningViewer(false) }} className="w-full text-left rounded-lg px-3 py-2 text-white" style={{ backgroundColor: '#193a29' }}>
+                      <button autoFocus onClick={() => { setOpViewerAsk(false); exportOrgPlanningViewer(false) }} className="w-full text-left rounded-lg px-3 py-2 text-white" style={{ backgroundColor: 'var(--accent)' }}>
                         <span className="block text-sm font-medium">Detailed</span>
                         <span className="block text-[11px] opacity-80">Pods & links, plus every org version, headcount and targets</span>
                       </button>
@@ -6633,7 +7196,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 </div>,
                 document.body
               )}
-              {(opSub === 'definition' || opHideRoster) && <button onClick={opLock} className="text-[11px] text-gray-500 hover:text-gray-200 mb-1" title="Lock Org planning">🔒 Lock</button>}
+              {!GC && (opSub === 'definition' || opHideRoster) && <button onClick={opLock} className="text-[11px] text-gray-500 hover:text-gray-200 mb-1" title="Lock Org planning">🔒 Lock</button>}
             </div>
           )
 
@@ -6655,7 +7218,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     <p className="text-xs text-gray-500 uppercase tracking-wider">New pod</p>
                     <input className={inputClass + ' w-full'} placeholder="Pod name *" value={opNewPod.name} onChange={e => setOpNewPod({ ...opNewPod, name: e.target.value })} onKeyDown={e => e.key === 'Enter' && opAddPod()} />
                     <textarea className={inputClass + ' w-full min-h-[80px]'} placeholder="Pod description" value={opNewPod.description} onChange={e => setOpNewPod({ ...opNewPod, description: e.target.value })} />
-                    <button onClick={opAddPod} disabled={!opNewPod.name.trim()} className="text-xs px-3 py-1.5 rounded-lg text-white hover:brightness-125 disabled:opacity-40" style={{ backgroundColor: '#193a29' }}>+ Add pod</button>
+                    <button onClick={opAddPod} disabled={!opNewPod.name.trim()} className="text-xs px-3 py-1.5 rounded-lg text-white hover:brightness-125 disabled:opacity-40" style={{ backgroundColor: 'var(--accent)' }}>+ Add pod</button>
                   </div>
 
                   {opPods.length >= 2 && (
@@ -6729,7 +7292,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                 <input autoFocus className={inputClass + ' w-full'} value={opPodEdit.name} onChange={e => setOpPodEdit({ ...opPodEdit, name: e.target.value })} onKeyDown={e => { if (e.key === 'Escape') setOpPodEdit(null) }} />
                                 <textarea className={inputClass + ' w-full min-h-[120px]'} value={opPodEdit.description} onChange={e => setOpPodEdit({ ...opPodEdit, description: e.target.value })} onKeyDown={e => { if (e.key === 'Escape') setOpPodEdit(null) }} />
                                 <div className="flex gap-2">
-                                  <button onClick={opSavePodEdit} className="text-xs px-3 py-1 rounded-lg text-white hover:brightness-125" style={{ backgroundColor: '#193a29' }}>Save</button>
+                                  <button onClick={opSavePodEdit} className="text-xs px-3 py-1 rounded-lg text-white hover:brightness-125" style={{ backgroundColor: 'var(--accent)' }}>Save</button>
                                   <button onClick={() => setOpPodEdit(null)} className="text-xs px-3 py-1 rounded-lg border border-gray-700 text-gray-400 hover:text-gray-100">Cancel</button>
                                 </div>
                               </div>
@@ -6897,7 +7460,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onClick={e => e.stopPropagation()}
                 onBlur={e => { setOpEditTeam(null); const v = e.target.value.trim() || null; if (v !== p.team_name) opUpdate(p.id, { team_name: v }) }}
                 onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setOpEditTeam(null) }}
-                className="mt-1 w-full min-w-[140px] bg-gray-950/70 border border-gray-600 rounded px-1.5 py-0.5 text-[11px] text-gray-100 focus:outline-none focus:ring-1 focus:ring-[#193a29]"
+                className="mt-1 w-full min-w-[140px] bg-gray-950/70 border border-gray-600 rounded px-1.5 py-0.5 text-[11px] text-gray-100 focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
               />
             )
             return p.team_name ? (
@@ -6930,7 +7493,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onDragOver={e => { e.preventDefault(); setOpDragOver(p.id) }}
                 onDragLeave={() => setOpDragOver(null)}
                 onDrop={onDropTo(p.id)}
-                className={`org-node inline-block text-left rounded-lg border px-3 py-2 cursor-grab active:cursor-grabbing transition-all ${over ? 'border-[#193a29] bg-[#193a29]/30 scale-105' : colorFor(d, p)} ${!over && !matchesWho(p) ? 'opacity-40 hover:opacity-90' : ''}`}
+                className={`org-node inline-block text-left rounded-lg border px-3 py-2 cursor-grab active:cursor-grabbing transition-all ${over ? 'border-[var(--accent)] bg-[var(--accent)]/30 scale-105' : colorFor(d, p)} ${!over && !matchesWho(p) ? 'opacity-40 hover:opacity-90' : ''}`}
                 title={!matchesWho(p) ? `Shown for context: ${opWho === 'consultants' ? 'not a consultant' : 'consultant'}, with matching people below` : undefined}
               >
                 <div className="flex items-center gap-2">
@@ -6941,7 +7504,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       onClick={e => e.stopPropagation()}
                       onBlur={e => { setOpEditTeam(null); opRename(p, e.target.value) }}
                       onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') setOpEditTeam(null) }}
-                      className="min-w-[160px] bg-gray-950/70 border border-gray-600 rounded px-1.5 py-0.5 text-sm text-gray-100 focus:outline-none focus:ring-1 focus:ring-[#193a29]"
+                      className="min-w-[160px] bg-gray-950/70 border border-gray-600 rounded px-1.5 py-0.5 text-sm text-gray-100 focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                     />
                   ) : (
                     <span onDoubleClick={() => setOpEditTeam(`name:${p.id}`)} title="Double-click to rename" className="text-sm font-medium text-gray-100 whitespace-nowrap cursor-text">{p.name}</span>
@@ -6974,7 +7537,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     onMouseDown={e => e.stopPropagation()}
                     onBlur={e => { setOpEditTeam(null); opSaveNote(p, e.target.value) }}
                     onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.target as HTMLTextAreaElement).blur(); if (e.key === 'Escape') setOpEditTeam(null) }}
-                    className="mt-1.5 block w-full min-w-[180px] bg-gray-950/70 border border-gray-600 rounded px-1.5 py-1 text-[11px] text-gray-100 focus:outline-none focus:ring-1 focus:ring-[#193a29] resize-y"
+                    className="mt-1.5 block w-full min-w-[180px] bg-gray-950/70 border border-gray-600 rounded px-1.5 py-1 text-[11px] text-gray-100 focus:outline-none focus:ring-1 focus:ring-[var(--accent)] resize-y"
                   />
                 ) : p.notes ? (
                   <button onClick={() => setOpEditTeam(`note:${p.id}`)} title="Edit note" className="mt-1.5 block max-w-[220px] text-left text-[11px] leading-snug text-gray-400 italic whitespace-pre-wrap break-words border-l-2 border-amber-400/60 pl-1.5 hover:text-gray-200">
@@ -7012,15 +7575,17 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             <div>
             {opSubTabs}
             <div className="flex flex-wrap items-center gap-2 mb-5">
+              {GC ? <span className="text-xs text-gray-500">Org copied from Org planning “{opVersions[0]?.name}” · edits here update the Staff tab</span> : <>
               <span className="text-xs text-gray-500 uppercase tracking-wider">Version</span>
               <select className={inputSmClass + ' !w-auto min-w-[200px]'} value={opVersionId} onChange={e => opSwitchVersion(e.target.value)}>
                 {opVersions.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
               </select>
-              <button onClick={opCloneVersion} className="text-xs px-2.5 py-1.5 rounded-lg text-white hover:brightness-125" style={{ backgroundColor: '#193a29' }} title="Copy this version (roster, chart, teams, order) into a new one">⧉ Clone</button>
+              <button onClick={opCloneVersion} className="text-xs px-2.5 py-1.5 rounded-lg text-white hover:brightness-125" style={{ backgroundColor: 'var(--accent)' }} title="Copy this version (roster, chart, teams, order) into a new one">⧉ Clone</button>
               <button onClick={opNewVersion} className="text-xs px-2.5 py-1.5 rounded-lg border border-gray-700 text-gray-300 hover:text-gray-100 hover:border-gray-500">+ New empty</button>
               <button onClick={opRenameVersion} className="text-xs px-2.5 py-1.5 rounded-lg border border-gray-700 text-gray-300 hover:text-gray-100 hover:border-gray-500">✎ Rename</button>
               <button onClick={opDeleteVersion} disabled={opVersions.length <= 1} className="text-xs px-2.5 py-1.5 rounded-lg border border-red-500/30 text-red-400/80 hover:text-red-400 disabled:opacity-30 disabled:cursor-not-allowed" title={opVersions.length <= 1 ? "Can't delete the only version" : 'Delete this version'}>Delete</button>
               <span className="text-[11px] text-gray-600 ml-1">{opVersions.length} version{opVersions.length === 1 ? '' : 's'} · each has its own roster & chart</span>
+              </>}
               <div className="flex-1" />
               <button
                 onClick={() => setOpHideRoster(v => !v)}
@@ -7134,7 +7699,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                 <td className="py-2 pr-3"><input placeholder="Pod / team name" value={opNewTarget.name} onChange={e => setOpNewTarget({ ...opNewTarget, name: e.target.value })} className={inputSmClass + ' !w-40'} /></td>
                                 <td></td>
                                 <td className="py-2 text-right"><input type="number" min={0} placeholder="0" value={opNewTarget.target} onChange={e => setOpNewTarget({ ...opNewTarget, target: e.target.value })} className={inputSmClass + ' !w-16 text-right no-spin'} /></td>
-                                <td colSpan={7} className="py-2 pl-3"><button onClick={async () => { if (!opNewTarget.name.trim() || opNewTarget.target === '') return; await opSaveTarget({ name: opNewTarget.name, target: opNewTarget.target }); setOpNewTarget({ name: '', target: '' }) }} className="text-xs px-2.5 py-1 rounded-lg text-white hover:brightness-125" style={{ backgroundColor: '#193a29' }}>+ Add target</button></td>
+                                <td colSpan={7} className="py-2 pl-3"><button onClick={async () => { if (!opNewTarget.name.trim() || opNewTarget.target === '') return; await opSaveTarget({ name: opNewTarget.name, target: opNewTarget.target }); setOpNewTarget({ name: '', target: '' }) }} className="text-xs px-2.5 py-1 rounded-lg text-white hover:brightness-125" style={{ backgroundColor: 'var(--accent)' }}>+ Add target</button></td>
                               </tr>
                             )}
                             {hc.rows.length > 0 && (
@@ -7187,12 +7752,12 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               <div className="w-64 shrink-0 sticky top-6 space-y-3">
                 <div className="flex items-center justify-between">
                   <p className="text-xs text-gray-500 uppercase tracking-wider">Roster · {opPeople.length}</p>
-                  <button onClick={opLock} className="text-[11px] text-gray-500 hover:text-gray-200" title="Lock Org planning">🔒 Lock</button>
+                  {!GC && <button onClick={opLock} className="text-[11px] text-gray-500 hover:text-gray-200" title="Lock Org planning">🔒 Lock</button>}
                 </div>
                 <div className="bg-gray-900 border border-gray-800 rounded-lg p-2 space-y-1.5">
                   <input className={inputSmClass} placeholder="Name *" value={opNew.name} onChange={e => setOpNew({ ...opNew, name: e.target.value })} onKeyDown={e => e.key === 'Enter' && opAddPerson()} />
                   <input className={inputSmClass} placeholder="Position" value={opNew.position} onChange={e => setOpNew({ ...opNew, position: e.target.value })} onKeyDown={e => e.key === 'Enter' && opAddPerson()} />
-                  <button onClick={opAddPerson} className="w-full text-xs py-1 rounded text-white hover:brightness-125" style={{ backgroundColor: '#193a29' }}>+ Add person</button>
+                  <button onClick={opAddPerson} className="w-full text-xs py-1 rounded text-white hover:brightness-125" style={{ backgroundColor: 'var(--accent)' }}>+ Add person</button>
                 </div>
                 <div className="flex items-center gap-2">
                   <label className="flex-1 text-center cursor-pointer text-xs text-gray-300 border border-gray-700 rounded-lg px-2 py-1.5 hover:text-gray-100 hover:border-gray-500">
@@ -7208,7 +7773,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                           <p className="text-gray-100 font-semibold mb-1">Download roster CSV</p>
                           <p className="text-xs text-gray-500 mb-4">Include consultants? There {nC === 1 ? 'is' : 'are'} {nC} consultant{nC === 1 ? '' : 's'} out of {opPeople.length} people in this version.</p>
                           <div className="flex flex-col gap-2">
-                            <button autoFocus onClick={() => { setOpCsvAsk(false); exportOrgPlanningCSV(true) }} className={btnPrimary + ' w-full'} style={{ backgroundColor: '#193a29' }}>Include consultants ({opPeople.length})</button>
+                            <button autoFocus onClick={() => { setOpCsvAsk(false); exportOrgPlanningCSV(true) }} className={btnPrimary + ' w-full'} style={{ backgroundColor: 'var(--accent)' }}>Include consultants ({opPeople.length})</button>
                             <button onClick={() => { setOpCsvAsk(false); exportOrgPlanningCSV(false) }} className="w-full text-sm text-gray-200 border border-gray-700 rounded-lg px-3 py-2 hover:text-gray-100 hover:border-gray-500">Exclude consultants ({opPeople.length - nC})</button>
                             <button onClick={() => setOpCsvAsk(false)} className="text-xs text-gray-500 hover:text-gray-200 mt-1">Cancel</button>
                           </div>
@@ -7217,7 +7782,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                       document.body
                     )
                   })()}
-                  {opPeople.length > 0 && <button onClick={opClearAll} className="text-xs text-red-400/80 hover:text-red-400 border border-red-500/30 rounded-lg px-2 py-1.5">Clear all</button>}
+                  {!GC && opPeople.length > 0 && <button onClick={opClearAll} className="text-xs text-red-400/80 hover:text-red-400 border border-red-500/30 rounded-lg px-2 py-1.5">Clear all</button>}
                 </div>
                 <p className="text-[10px] text-gray-600 leading-snug">CSV needs a <span className="text-gray-400">Name</span> column (optional <span className="text-gray-400">Position</span>). Existing names get their position updated.</p>
                 {opImportMsg && <p className="text-[11px] text-emerald-400">{opImportMsg}</p>}
@@ -7243,7 +7808,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                             title="Click to rename"
                             onBlur={async e => { const el = e.target; if (!(await opRename(p, el.value))) el.value = p.name }}
                             onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); if (e.key === 'Escape') { (e.target as HTMLInputElement).value = p.name; (e.target as HTMLInputElement).blur() } }}
-                            className={`w-full min-w-0 bg-transparent font-medium leading-tight rounded px-0.5 -mx-0.5 hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[#193a29] ${p.in_chart ? 'text-gray-500' : 'text-gray-200'}`}
+                            className={`w-full min-w-0 bg-transparent font-medium leading-tight rounded px-0.5 -mx-0.5 hover:bg-gray-800/60 focus:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-[var(--accent)] ${p.in_chart ? 'text-gray-500' : 'text-gray-200'}`}
                           />
                           {p.in_chart && <span className="text-[10px] whitespace-nowrap">· on chart</span>}
                         </div>
@@ -7308,7 +7873,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                                     <label key={pos} className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer hover:text-gray-100">
                                       <input
                                         type="checkbox"
-                                        className="accent-[#193a29]"
+                                        className="accent-[var(--accent)]"
                                         checked={consultantSet.has(pos)}
                                         onChange={e => setConsultantPositions(e.target.checked ? [...consultantSet, pos] : [...consultantSet].filter(x => x !== pos))}
                                       />
@@ -7352,7 +7917,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   onDragOver={e => { e.preventDefault(); setOpDragOver('__top__') }}
                   onDragLeave={() => setOpDragOver(null)}
                   onDrop={onDropTo(null)}
-                  className={`rounded-xl border-2 border-dashed flex items-center justify-center text-center transition-all mb-4 ${roots.length ? 'min-h-[44px]' : 'min-h-[240px]'} ${opDragOver === '__top__' ? 'border-[#193a29] bg-[#193a29]/10' : 'border-gray-700'}`}
+                  className={`rounded-xl border-2 border-dashed flex items-center justify-center text-center transition-all mb-4 ${roots.length ? 'min-h-[44px]' : 'min-h-[240px]'} ${opDragOver === '__top__' ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'border-gray-700'}`}
                 >
                   <p className="text-sm text-gray-500 px-6">
                     {roots.length
@@ -7415,7 +7980,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               )}
               <div className="flex gap-2 justify-end mt-5">
                 <button className={btnCancel} onClick={() => setStaffUpdateOpen(false)}>Cancel</button>
-                <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={sendStaffingUpdate}>Post to #code_pod</button>
+                <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={sendStaffingUpdate}>Post to #code_pod</button>
               </div>
             </div>
           </div>
@@ -7457,7 +8022,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               )}
               <div className="flex gap-2 justify-end mt-5">
                 <button className={btnCancel} onClick={() => setOverviewOpen(false)}>Cancel</button>
-                <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={sendOverview}>Post to #code_pod</button>
+                <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={sendOverview}>Post to #code_pod</button>
               </div>
             </div>
           </div>
@@ -7490,7 +8055,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             <div className="flex gap-2 justify-end">
               <button className={btnCancel} onClick={() => { setPendingSlackIds(null); setSlackIdInputs({}) }}>Cancel</button>
               <button className={btnEdit} onClick={() => { const p = pendingSlackIds.project; setPendingSlackIds(null); setSlackIdInputs({}); requestMilestoneUpdate(p) }}>Skip &amp; send</button>
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={submitSlackIdsAndRequest}>Save &amp; request</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={submitSlackIdsAndRequest}>Save &amp; request</button>
             </div>
           </div>
         </div>
@@ -7522,7 +8087,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             <div className="flex gap-2 justify-end">
               <button className={btnCancel} onClick={() => { setLeadIdPrompt(null); setLeadIdInputs({}) }}>Cancel</button>
               <button className={btnEdit} onClick={() => submitLeadIds(true)}>Skip &amp; preview</button>
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={() => submitLeadIds(false)}>Save &amp; preview</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={() => submitLeadIds(false)}>Save &amp; preview</button>
             </div>
           </div>
         </div>
@@ -7536,7 +8101,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             <pre className="text-xs text-gray-200 bg-gray-800/60 border border-gray-700 rounded-lg p-3 max-h-[50vh] overflow-y-auto whitespace-pre-wrap">{buildLeadText(leadPreview.leads, leadPreview.override, 'preview')}</pre>
             <div className="flex gap-2 justify-end mt-4">
               <button className={btnCancel} onClick={() => setLeadPreview(null)}>Cancel</button>
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={sendLeadConfirmation}>Send to #code_leads_plus</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={sendLeadConfirmation}>Send to #code_leads_plus</button>
             </div>
           </div>
         </div>
@@ -7548,7 +8113,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             <p className="text-sm font-semibold text-gray-100 mb-2">Export projects to CSV</p>
             <p className="text-xs text-gray-500 mb-5">Include completed projects in the export?</p>
             <div className="flex flex-col gap-2">
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={() => exportProjectsCSV(true)}>Include completed</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={() => exportProjectsCSV(true)}>Include completed</button>
               <button className="text-sm font-medium px-4 py-2 rounded-lg border border-gray-700 text-gray-300 hover:text-gray-100 hover:border-gray-600 transition-colors" onClick={() => exportProjectsCSV(false)}>Exclude completed</button>
               <button className={btnCancel + ' mt-1'} onClick={() => setProjectCsvPrompt(false)}>Cancel</button>
             </div>
@@ -7567,7 +8132,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               <button className={btnCancel} onClick={() => setConfirmEmptyUpdate(null)}>No, cancel</button>
               <button
                 className={btnPrimary}
-                style={{ backgroundColor: '#193a29' }}
+                style={{ backgroundColor: 'var(--accent)' }}
                 onClick={() => { const p = confirmEmptyUpdate; setConfirmEmptyUpdate(null); proceedRequest(p) }}
               >
                 Yes, request update
@@ -7594,7 +8159,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 {!isRoot && (
                   <button
                     className="text-sm px-4 py-2 rounded-lg text-white font-medium hover:brightness-125 transition-colors"
-                    style={{ backgroundColor: '#193a29' }}
+                    style={{ backgroundColor: 'var(--accent)' }}
                     onClick={() => { const id = pendingOrgRemove; setPendingOrgRemove(null); removeOrgReattach(id) }}
                   >
                     Remove only {s?.name} — move reports up{managerName ? ` to ${managerName}` : ''}
@@ -7623,7 +8188,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             </p>
             <div className="flex gap-2 justify-end">
               <button className={btnCancel} onClick={() => setConfirmClearAll(false)}>Cancel</button>
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={clearAllAssignments}>Clear all</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={clearAllAssignments}>Clear all</button>
             </div>
           </div>
         </div>
@@ -7715,7 +8280,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 {e.id && <button className={btnDanger} onClick={() => deleteUtilTeam(e)}>Remove team</button>}
                 <div className="flex gap-2 ml-auto">
                   <button className={btnCancel} onClick={() => setUtilEdit(null)}>Cancel</button>
-                  <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={saveUtilEdit}>{e.id ? 'Save' : 'Add team'}</button>
+                  <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={saveUtilEdit}>{e.id ? 'Save' : 'Add team'}</button>
                 </div>
               </div>
             </div>
@@ -7797,7 +8362,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             </p>
             <div className="flex gap-2 justify-end">
               <button className={btnCancel} onClick={() => setConfirmClearInactive(false)}>Cancel</button>
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={clearInactiveStaffing}>Clear staffing</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={clearInactiveStaffing}>Clear staffing</button>
             </div>
           </div>
         </div>
@@ -7819,7 +8384,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 onChange={e => setFlexNote(e.target.value)}
                 onKeyDown={async e => {
                   if (e.key === 'Enter') {
-                    const { data } = await supabase.from('staff').update({ flexed: true, ooo: false, onboarding: false, flex_notes: flexNote.trim() || null }).eq('id', pendingFlex.staffId).select().single()
+                    const { data } = await supabase.from(T.staff).update({ flexed: true, ooo: false, onboarding: false, flex_notes: flexNote.trim() || null }).eq('id', pendingFlex.staffId).select().single()
                     if (data) setStaff(prev => prev.map(s => s.id === pendingFlex.staffId ? data : s))
                     if (pendingFlex.assignmentId) await removeAssignment(pendingFlex.assignmentId)
                     setPendingFlex(null); setFlexNote('')
@@ -7830,9 +8395,9 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 <button className={btnCancel} onClick={() => { setPendingFlex(null); setFlexNote('') }}>Cancel</button>
                 <button
                   className={btnPrimary}
-                  style={{ backgroundColor: '#193a29' }}
+                  style={{ backgroundColor: 'var(--accent)' }}
                   onClick={async () => {
-                    const { data } = await supabase.from('staff').update({ flexed: true, ooo: false, onboarding: false, flex_notes: flexNote.trim() || null }).eq('id', pendingFlex.staffId).select().single()
+                    const { data } = await supabase.from(T.staff).update({ flexed: true, ooo: false, onboarding: false, flex_notes: flexNote.trim() || null }).eq('id', pendingFlex.staffId).select().single()
                     if (data) setStaff(prev => prev.map(s => s.id === pendingFlex.staffId ? data : s))
                     if (pendingFlex.assignmentId) await removeAssignment(pendingFlex.assignmentId)
                     setPendingFlex(null); setFlexNote('')
@@ -7865,9 +8430,9 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 <button className={btnCancel} onClick={() => { setPendingOOO(null); setOooDate('') }}>Cancel</button>
                 <button
                   className={btnPrimary}
-                  style={{ backgroundColor: '#193a29' }}
+                  style={{ backgroundColor: 'var(--accent)' }}
                   onClick={async () => {
-                    const { data } = await supabase.from('staff').update({ ooo: true, flexed: false, onboarding: false, ooo_return_date: oooDate || null }).eq('id', pendingOOO.staffId).select().single()
+                    const { data } = await supabase.from(T.staff).update({ ooo: true, flexed: false, onboarding: false, ooo_return_date: oooDate || null }).eq('id', pendingOOO.staffId).select().single()
                     if (data) setStaff(prev => prev.map(s => s.id === pendingOOO.staffId ? data : s))
                     if (pendingOOO.assignmentId) await removeAssignment(pendingOOO.assignmentId)
                     setPendingOOO(null)
@@ -7902,7 +8467,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               <button className={btnCancel} onClick={() => { setPendingScenarioDrop(null); setDropRole('') }}>Cancel</button>
               <button
                 className={btnPrimary}
-                style={{ backgroundColor: '#193a29' }}
+                style={{ backgroundColor: 'var(--accent)' }}
                 onClick={async () => {
                   await addScenarioAssignmentDirect(selectedScenarioId, pendingScenarioDrop.projectId, pendingScenarioDrop.staffId, dropRole)
                   setPendingScenarioDrop(null)
@@ -7926,7 +8491,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             </p>
             <div className="flex gap-2 justify-end">
               <button className={btnCancel} onClick={() => setConfirmApplyScenario(null)}>Cancel</button>
-              <button className={btnPrimary} style={{ backgroundColor: '#193a29' }} onClick={() => applyScenarioToLive(confirmApplyScenario)}>Apply to live</button>
+              <button className={btnPrimary} style={{ backgroundColor: 'var(--accent)' }} onClick={() => applyScenarioToLive(confirmApplyScenario)}>Apply to live</button>
             </div>
           </div>
         </div>
@@ -7945,9 +8510,9 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
               <button className={btnCancel} onClick={() => setConfirmFreeStaff(null)}>Keep assignments</button>
               <button
                 className={btnPrimary}
-                style={{ backgroundColor: '#193a29' }}
+                style={{ backgroundColor: 'var(--accent)' }}
                 onClick={async () => {
-                  await supabase.from('assignments').delete().eq('project_id', confirmFreeStaff.projectId)
+                  await supabase.from(T.assignments).delete().eq('project_id', confirmFreeStaff.projectId)
                   setAssignments(prev => prev.filter(a => a.project_id !== confirmFreeStaff.projectId))
                   setConfirmFreeStaff(null)
                 }}

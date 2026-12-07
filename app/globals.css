@@ -3,6 +3,7 @@
 :root {
   --background: #030712;
   --foreground: #f9fafb;
+  --accent: #193a29; /* Code Pod green */
 }
 
 @theme inline {
@@ -33,6 +34,38 @@ html.light {
   --color-gray-50:  oklch(8%  0.02 264);
   color-scheme: light;
   --color-amber-400: oklch(55% 0.16 68); /* darken amber for readability on light bg */
+}
+
+/* GenAI Core workspace: navy palette (dark first, then light). Set on <html> while GenAI Core is open. */
+html.genai {
+  --accent: #1d3f8a;
+  --background: #050b1a;
+  --color-gray-950: #050b1a;
+  --color-gray-900: #0a1530;
+  --color-gray-800: #13203f;
+  --color-gray-700: #1e2d52;
+  --color-gray-600: #3a4a70;
+  --color-gray-500: #66759b;
+  --color-gray-400: #96a3c2;
+  --color-gray-300: #bdc7dd;
+  --color-gray-200: #d9dfed;
+  --color-gray-100: #eef1f8;
+  --color-gray-50:  #f6f8fc;
+}
+html.genai.light {
+  --accent: #0c2559;
+  --background: #ffffff;
+  --color-gray-950: oklch(100% 0 0);
+  --color-gray-900: oklch(98% 0.006 260);
+  --color-gray-800: oklch(94.5% 0.014 262);
+  --color-gray-700: oklch(89% 0.02 262);
+  --color-gray-600: oklch(70% 0.035 262);
+  --color-gray-500: oklch(54% 0.05 262);
+  --color-gray-400: oklch(43% 0.06 262);
+  --color-gray-300: oklch(36% 0.065 262);
+  --color-gray-200: oklch(27% 0.07 262);
+  --color-gray-100: oklch(18% 0.07 262);
+  --color-gray-50:  oklch(10% 0.05 262);
 }
 
 /* Hide native number-input spinners (we provide custom +/- steppers) */
@@ -67,3 +100,9 @@ html.light {
   content: ''; position: absolute; left: -18px; top: 20px;
   width: 14px; height: 0; border-top: 1px solid rgba(125, 130, 140, 0.45);
 }
+
+/* GenAI Core logo: navy on light backgrounds, white on dark */
+.genai-logo-dark { display: block; }
+.genai-logo-light { display: none; }
+html.light .genai-logo-dark { display: none; }
+html.light .genai-logo-light { display: block; }
