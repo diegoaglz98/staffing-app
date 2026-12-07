@@ -3339,7 +3339,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             />
           )}
           <h1 className="text-xl font-semibold text-gray-100 tracking-tight">{GC ? 'GenAI Core Project Manager' : 'Code Pod Project Manager'}</h1>
-          {GC && onSwitchWorkspace && (
+          {onSwitchWorkspace && (
             <button onClick={onSwitchWorkspace} className="ml-2 text-xs px-2.5 py-1 rounded-lg border border-gray-700 text-gray-400 hover:text-gray-100 hover:border-gray-500" title="Go back to the workspace picker">
               ⇄ Switch workspace
             </button>
