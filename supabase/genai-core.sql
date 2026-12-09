@@ -56,6 +56,7 @@ create table if not exists gc_people (
   slack_user_id text,
   created_at timestamptz default now()
 );
+alter table gc_people add column if not exists is_sublead boolean not null default false;
 
 -- Projects & assignments (same shape as Code Pod's, plus a pod) ---------------------------
 create table if not exists gc_projects (like projects including all);

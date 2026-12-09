@@ -71,7 +71,7 @@ export async function GET(request: Request) {
   return NextResponse.json({ people: data, versions, versionId })
 }
 
-type Person = { id?: string; version_id?: string; name?: string; position?: string | null; team_name?: string | null; parent_id?: string | null; in_chart?: boolean; sort_order?: number | null; notes?: string | null }
+type Person = { id?: string; version_id?: string; name?: string; position?: string | null; team_name?: string | null; parent_id?: string | null; in_chart?: boolean; sort_order?: number | null; notes?: string | null; is_sublead?: boolean | null }
 
 export async function POST(request: Request) {
   const body = await request.json().catch(() => ({}))
@@ -108,6 +108,7 @@ export async function POST(request: Request) {
     if (p.in_chart !== undefined) out.in_chart = !!p.in_chart
     if (p.sort_order !== undefined) out.sort_order = p.sort_order == null ? null : Number(p.sort_order)
     if (p.notes !== undefined) out.notes = (p.notes ?? '').toString().trim() || null
+    if (p.is_sublead !== undefined) out.is_sublead = !!p.is_sublead
     return out
   }
 

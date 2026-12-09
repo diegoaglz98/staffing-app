@@ -168,6 +168,7 @@ type PlanPerson = {
   in_chart: boolean
   sort_order?: number | null
   notes?: string | null
+  is_sublead?: boolean | null // GenAI Core: flagged with the 👑 on the org chart
 }
 
 const PRIORITIES = ['P00', 'P0', 'P1', 'P2']
@@ -1927,6 +1928,14 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
   async function opUpdate(id: string, patch: Partial<PlanPerson>) {
     setOpPeople(prev => prev.map(p => p.id === id ? { ...p, ...patch } : p))
     try { await opApi({ action: 'update', id, patch }) } catch { opLoad() }
+  }
+  async function opSetSublead(p: PlanPerson, on: boolean) {
+    setOpPeople(prev => prev.map(x => x.id === p.id ? { ...x, is_sublead: on } : x))
+    try { await opApi({ action: 'update', id: p.id, patch: { is_sublead: on } }) }
+    catch (e) {
+      if (/is_sublead/.test(String(e instanceof Error ? e.message : e))) alert('Sub-leads need a one-time database update. Run this in Supabase → SQL editor:\n\nalter table gc_people add column if not exists is_sublead boolean not null default false;')
+      opLoad()
+    }
   }
   async function opSaveNote(p: PlanPerson, raw: string) {
     const notes = raw.trim() || null
@@ -7400,7 +7409,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
             { cls: 'border-sky-500/50 bg-sky-500/15', dot: 'bg-sky-500/70 border-sky-500', label: 'Level 3' },
           ]
           // Consultants get their own color (violet), overriding the level color
-          const colorFor = (d: number, p?: PlanPerson) => !opColorsOn ? 'border-gray-700 bg-gray-900' : p && isConsultant(p) ? 'border-violet-500/50 bg-violet-500/15' : d < 3 ? LEVEL[d].cls : 'border-gray-700 bg-gray-900'
+          const colorFor = (d: number, p?: PlanPerson) => GC && p?.is_sublead ? 'border-yellow-400/70 bg-yellow-300/25' : !opColorsOn ? 'border-gray-700 bg-gray-900' : p && isConsultant(p) ? 'border-violet-500/50 bg-violet-500/15' : d < 3 ? LEVEL[d].cls : 'border-gray-700 bg-gray-900'
 
           const onDropTo = (targetId: string | null) => (e: React.DragEvent) => {
             e.preventDefault(); e.stopPropagation(); setOpDragOver(null)
@@ -7510,6 +7519,16 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                     <span onDoubleClick={() => setOpEditTeam(`name:${p.id}`)} title="Double-click to rename" className="text-sm font-medium text-gray-100 whitespace-nowrap cursor-text">{p.name}</span>
                   )}
                   {kids.length > 0 && <span className="text-[10px] text-gray-500" title={`${descendantCount(p.id)} people below`}>({descendantCount(p.id)})</span>}
+                  {GC && (
+                    <button
+                      onClick={() => opSetSublead(p, !p.is_sublead)}
+                      title={p.is_sublead ? 'Sub-lead — click to unflag' : 'Flag as sub-lead'}
+                      aria-pressed={!!p.is_sublead}
+                      className={`leading-none transition-colors ${p.is_sublead ? 'text-yellow-500' : 'text-gray-600 hover:text-yellow-500'}`}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill={p.is_sublead ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 7l5 4 5-7 5 7 5-4-2 12H4L2 7z" /><path d="M4 21h16" /></svg>
+                    </button>
+                  )}
                   <button onClick={() => opRemoveFromChart(p.id)} title="Remove from chart (reports move up)" className="text-gray-500 hover:text-red-400 leading-none text-xs">✕</button>
                 </div>
                 {d === 1 && (() => {
@@ -7844,6 +7863,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                   <div className="flex items-center gap-4 flex-wrap text-[11px] text-gray-500">
                     {opColorsOn && LEVEL.map(l => <span key={l.label} className="flex items-center gap-1.5"><span className={`w-2.5 h-2.5 rounded-full border ${l.dot}`} /> {l.label}</span>)}
                     {opColorsOn && consultantSet.size > 0 && <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full border bg-violet-500/70 border-violet-500" /> Consultants</span>}
+                    {GC && <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full border bg-yellow-300/70 border-yellow-400" /> Sub-leads 👑</span>}
                     <span className="text-gray-600">· team names on levels 1–3</span>
                   </div>
                   <div className="flex items-center gap-3 flex-wrap">
