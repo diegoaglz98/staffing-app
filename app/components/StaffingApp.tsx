@@ -7403,6 +7403,27 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
           const descendantCount = (id: string): number => shownKids(id).reduce((n, c) => n + (matchesWho(c) ? 1 : 0) + descendantCount(c.id), 0)
           const isAncestorOrSelf = (anc: string, node: string) => { let cur: string | null = node; while (cur) { if (cur === anc) return true; cur = parentOf(cur) } return false }
           const teamOf = (id: string) => { let cur: string | null = id; while (cur) { const t = byId.get(cur)?.team_name; if (t && depthOf(cur) < 3) return t; cur = parentOf(cur) } return null }
+          // Team size for the people right below the top person, regardless of the who-filter
+          const everyoneBelow = (id: string, seen = new Set<string>()): PlanPerson[] => childrenOf(id).flatMap(k => seen.has(k.id) ? [] : (seen.add(k.id), [k, ...everyoneBelow(k.id, seen)]))
+          const teamStats = (p: PlanPerson) => {
+            const direct = childrenOf(p.id)
+            if (!direct.length) return null
+            const all = everyoneBelow(p.id)
+            const fteDirect = direct.filter(k => !isConsultant(k)).length
+            const fteTeam = all.filter(k => !isConsultant(k)).length
+            const cell = (n: number, label: string, tip: string) => (
+              <span title={tip} className="whitespace-nowrap"><span className="font-semibold text-gray-300">{n}</span> {label}</span>
+            )
+            return (
+              <div className="mt-1 flex items-center gap-1.5 text-[10px] text-gray-500">
+                {cell(fteDirect, 'FTE direct', 'FTE direct reports (consultants excluded)')}
+                <span className="text-gray-700">·</span>
+                {cell(fteTeam, 'FTE team', 'Everyone below them who is an FTE (consultants excluded)')}
+                <span className="text-gray-700">·</span>
+                {cell(all.length, 'incl. consultants', 'Everyone below them, consultants included')}
+              </div>
+            )
+          }
           const LEVEL = [
             { cls: 'border-amber-500/60 bg-amber-500/15', dot: 'bg-amber-500/70 border-amber-500', label: 'Level 1' },
             { cls: 'border-emerald-500/50 bg-emerald-500/15', dot: 'bg-emerald-500/70 border-emerald-500', label: 'Level 2' },
@@ -7545,6 +7566,7 @@ ${sections || '<p><em>No milestones yet.</em></p>'}
                 })()}
                 {p.position && <p className="text-[11px] text-gray-500 whitespace-nowrap">{p.position}</p>}
                 {teamEditor(p, d)}
+                {d === 1 && teamStats(p)}
                 {d === 1 && leadTargetNote(p)}
                 {opEditTeam === `note:${p.id}` ? (
                   <textarea
